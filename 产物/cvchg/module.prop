@@ -1,7 +1,7 @@
 id=cvchg
-name=恒压充电控制
-version=v1.24.5
-versionCode=90
+name=恒压充电控制 (OnePlus 15 Rust)
+version=v2.0.0
+versionCode=100
 author=枫落1911
-description=UFCS、PPS自适应功率恒压充电加速，智能温控，充电协议控制，充电曲线记录
+description=OnePlus 15 (SM8850) Rust 多协议恒压充电控制：UFCS(120W)/PPS(55W) 自适应恒压、闭环温控、PLC 旁路让渡、多语言 WebUI
 updateJson=

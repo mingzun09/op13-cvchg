@@ -2,8 +2,10 @@
 SKIPUNZIP=0
 _ver=$(awk -F= '$1=="version"{print $2; exit}' "$MODPATH/module.prop" 2>/dev/null | tr -d '\r ')
 [ -n "$_ver" ] || _ver="cvchg"
-ui_print "- 恒压充电模块 ${_ver} UFCS、PPS 多协议恒压充电加速 (一加13 PJZ110)"
-ui_print "- 支持 UFCS、PPS 协议自适应功率恒压充电加速，智能温控，充电协议控制，充电曲线记录"
+_model=$(getprop ro.product.model 2>/dev/null | tr -d '\r')
+[ -n "$_model" ] || _model="OnePlus 15"
+ui_print "- 恒压充电模块 ${_ver} Rust Edition (${_model} / SM8850)"
+ui_print "- 支持 UFCS(120W) / PPS(55W) 恒压控流、闭环温控、PLC 旁路让渡与多语言 WebUI"
 
 _modpath_norm=${MODPATH%/}
 if [ -n "$_modpath_norm" ] && [ "$_modpath_norm" != "/data/adb/modules/cvchg" ]; then
@@ -15,7 +17,6 @@ if [ -n "$_modpath_norm" ] && [ "$_modpath_norm" != "/data/adb/modules/cvchg" ];
         ui_print "- 保留历史日志与充电记录: logs/"
         mkdir -p "$MODPATH/logs"
         cp -af /data/adb/modules/cvchg/logs/. "$MODPATH/logs/" 2>/dev/null
-        # 清理瞬态锁与运行期状态文件，保留 cvchg.log* 与全部 .csv/.csv.gz
         rm -rf "$MODPATH/logs/.cvchg.lock" \
                "$MODPATH/logs/.service.lock" \
                "$MODPATH/logs/.conf.lock" \
@@ -31,7 +32,6 @@ fi
 
 set_perm_recursive "$MODPATH/bin" 0 0 0755 0755
 [ -f "$MODPATH/bin/cvchg.ko" ] && set_perm "$MODPATH/bin/cvchg.ko" 0 0 0644
-[ -d "$MODPATH/lib" ] && set_perm_recursive "$MODPATH/lib" 0 0 0755 0644
 [ -d "$MODPATH/webroot" ] && set_perm_recursive "$MODPATH/webroot" 0 0 0755 0644
 set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/post-fs-data.sh" 0 0 0755

@@ -24,7 +24,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$HERE/.." && pwd)"
 : "${KB:=}"
 if [ -z "${KT:-}" ] && [ -n "$KB" ]; then
-    KT="$KB/android_kernel_common_oneplus_sm8750-oneplus-sm8750_b_16.0.0_oneplus_13"
+    KT="$KB/android_kernel_common_oneplus_sm8850"
 fi
 : "${KT:=}"
 : "${OUT:=$REPO_ROOT/产物}"
@@ -110,7 +110,7 @@ verify_ko_elf() {
     }
     echo "-- 校验 ELF（__versions CRC 与 this_module 节大小）: $ko_path --"
     "$PYTHON_ELF" - "$ko_path" <<'PY'
-import struct, sys
+import os, struct, sys
 from elftools.elf.elffile import ELFFile
 
 with open(sys.argv[1], 'rb') as f:
@@ -141,8 +141,14 @@ with open(sys.argv[1], 'rb') as f:
         sys.exit(1)
     tm_size = tm_sec['sh_size']
     print('   this_module_size=%#x (%06x)' % (tm_size, tm_size))
-    if tm_size != 0x600:
-        sys.stderr.write('错误: this_module 大小为 %#x（基线 0x600），可能 insmod 失败\n' % tm_size)
+    expected_tm = os.environ.get('EXPECTED_TM_SIZE', '').strip()
+    if expected_tm:
+        exp = int(expected_tm, 0)
+        if tm_size != exp:
+            sys.stderr.write('错误: this_module 大小为 %#x（期望 %#x），可能 insmod 失败\n' % (tm_size, exp))
+            sys.exit(1)
+    elif tm_size == 0:
+        sys.stderr.write('错误: this_module 大小为 0\n')
         sys.exit(1)
 PY
 }

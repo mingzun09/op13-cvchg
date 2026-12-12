@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * cvchg 内核辅助模块 —— 一加13 多协议恒压充电
+ * cvchg 内核辅助模块 —— 一加 15（SM8850 / PLK110 / CPH2745 / Linux 6.12）多协议恒压充电
+ * （同时向后兼容一加 13 SM8750 / Linux 6.6 同源 oplus_chg_v2 驱动）
  *
  * 四个运行期可逆机制（都在厂商驱动 oplus_chg_v2.ko 内，零硬编码偏移、停用/卸载原子还原）：
  *
@@ -448,7 +449,7 @@ static bool cv_fingerprint(unsigned long fn, int *desc_off)
 		if (rn1 != 0 && !(base_mask & (1u << rn1)))	/* 基址必须为 x0 或其别名 */
 			continue;
 		o1 = (int)(((w[i] >> 10) & 0xFFFu) * 8);
-		if (o1 < 0x200 || o1 > 0x400)
+		if (o1 < 0x180 || o1 > 0x800)
 			continue;
 		{
 			u32 inner_mask = base_mask;
@@ -494,12 +495,16 @@ static bool cv_has_stride(unsigned long fn)
 	return false;
 }
 
-/* 返回 0 且 g_puc_addr 非 0 表示锚点解析成功 */
+/* 返回 0 且 g_puc_addr 非 0 表示锚点解析成功。
+ * 一加 15（SM8850）启用 CONFIG_OPLUS_DYNAMIC_CONFIG_CHARGER=y，使 struct oplus_chg_strategy_desc
+ * 多出 strategy_alloc_by_param_head 指针，strategy_get_data 偏移由 +0x38 移至 +0x40；
+ * 自动探测候选偏移 {0x40, 0x38, 0x48, 0x30} 并结合入口/结构/步长三重指纹校验（fail-closed）。 */
 static int cv_resolve_puc(void)
 {
+	static const unsigned long gd_offs[] = { 0x40, 0x38, 0x48, 0x30 };
 	struct kprobe anchor = { .symbol_name = "puc2_strategy_register" };
-	unsigned long an, desc, gd;
-	int doff = 0;
+	unsigned long an, desc, gd = 0, matched_off = 0;
+	int doff = 0, i;
 
 	if (register_kprobe(&anchor)) {
 		pr_err("cvchg: anchor puc2_strategy_register 不可解析\n");
@@ -517,28 +522,32 @@ static int cv_resolve_puc(void)
 		pr_err("cvchg: anchor desc 解码失败 %#lx\n", desc);
 		return -EINVAL;
 	}
-	gd = puc_rd_u64((const void *)(desc + 0x38));
-	if (!kaddr_valid(gd) || (gd & 3)) {
-		pr_err("cvchg: anchor get_data 指针非法 %#lx\n", gd);
-		return -EINVAL;
+	for (i = 0; i < (int)ARRAY_SIZE(gd_offs); i++) {
+		unsigned long cand = puc_rd_u64((const void *)(desc + gd_offs[i]));
+		int cand_doff = 0;
+
+		if (!kaddr_valid(cand) || (cand & 3))
+			continue;
+		if (!puc_entry_ok(cv_rd32(cand)))
+			continue;
+		if (!cv_fingerprint(cand, &cand_doff))
+			continue;
+		if (!cv_has_stride(cand))
+			continue;
+		gd = cand;
+		doff = cand_doff;
+		matched_off = gd_offs[i];
+		break;
 	}
-	if (!puc_entry_ok(cv_rd32(gd))) {
-		pr_err("cvchg: anchor get_data 入口指纹不符 %#lx\n", gd);
-		return -EINVAL;
-	}
-	if (!cv_fingerprint(gd, &doff)) {
-		pr_err("cvchg: 结构偏移指纹未匹配\n");
-		return -EINVAL;
-	}
-	if (!cv_has_stride(gd)) {
-		pr_err("cvchg: 行步长指纹未匹配\n");
+	if (!gd) {
+		pr_err("cvchg: anchor get_data/指纹未匹配 (desc=%#lx)\n", desc);
 		return -EINVAL;
 	}
 	g_puc_addr = gd;
 	g_desc_off = doff;
 	g_ladder_src = 1;
-	pr_info("cvchg: anchor ok get_data=%px desc_off=%#x\n",
-		(void *)gd, g_desc_off);
+	pr_info("cvchg: anchor ok get_data=%px (desc+%#lx) desc_off=%#x\n",
+		(void *)gd, matched_off, g_desc_off);
 	return 0;
 }
 
@@ -781,17 +790,17 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 		return puc_skip(3, "num out of range", num, PUC_MAXROWS);
 
 	/* 全表逐行校验：
-	 * 行布局（共 0x14 = 20B，5×u32，离线 RE 确认）：
-	 *   row[0] (+0x00): target_curr (mA, 合法 0..12000)
+	 * 行布局（共 0x14 = 20B，5×u32，struct puc_strategy_data 源码确认）：
+	 *   row[0] (+0x00): target_vbus (mV, 合法 0..22000，兼容 11V/15V/20V)
 	 *   row[1] (+0x04): target_vbat (mV, 合法 3800..4700，逐行单调不减)
-	 *   row[2] (+0x08): step/exit 辅参 (合法 0..20000)
-	 *   row[3] (+0x0c): flags（仅低 3 位有效，末档 bit0 必须置 1）
-	 *   row[4] (+0x10): 保留/辅参
+	 *   row[2] (+0x08): target_ibus (mA, 合法 0..20000)
+	 *   row[3] (+0x0c): flags（exit:1 / support_cv:1，仅低 3 位有效，末档 bit0 必须置 1）
+	 *   row[4] (+0x10): target_time
 	 * 循环正常结束时，row[0..4] 即为末档行（num - 1）。*/
 	for (i = 0; i < (int)num; i++) {
 		puc_rd(row, (const void *)(rows + (unsigned long)i * PUC_ROW_SZ), PUC_ROW_SZ);
 		if (row[1] < 3800 || row[1] > 4700 || row[2] > 20000 ||
-		    row[0] > 12000 || (row[3] & ~7u))
+		    row[0] > 22000 || (row[3] & ~7u))
 			return puc_skip(4, "row range", num, row[1]);
 		if (i && row[1] < prev_vbat)
 			return puc_skip(5, "row order", num, row[1]);
@@ -1128,7 +1137,7 @@ static bool warm_scan_monitor_work(unsigned long fn, int *nh_out, int *def_out)
 					int doff = (int)(a64_imm12(wk) * 4);
 					int diff = nh_off - doff;
 
-					if (diff >= 0x20 && diff <= 0x60) {
+					if (diff >= 0x18 && diff <= 0x80) {
 						bool found = false;
 
 						for (j = 0; j < n_def; j++) {
@@ -1553,7 +1562,7 @@ static void __init warm_init_hooks(void)
  *      -2/-1: ldr  wR, [xOnlineRn, #online_off] ; cbz wR（解析 bcdev->usb_online 偏移）
  *       0   : mov  w0, #0x14 (0x52800280，msleep(20))
  * ==========================================================================*/
-#define PDO_SCAN_MAX_INSNS    512
+#define PDO_SCAN_MAX_INSNS    768
 #define A64_MOV_W0_WZR        0x2A1F03E0u
 #define A64_MOV_W0_NEG1       0x12800000u
 #define A64_MOV_W0_20         0x52800280u
@@ -1590,7 +1599,8 @@ static bool pdo_scan_adsp_ufcs_pdo_set(unsigned long fn)
 	int strb_cnt = 0, err_cnt = 0, loop_cnt = 0;
 	int ready_rn = -1, ready_imm = -1;
 	int online_rn = -1, online_off = -1;
-	int err_off = -1;
+	int err_offs[4];
+	int err_off = -1, loop_pos = -1;
 	bool has_exit = false;
 	int exit_imm = -1;
 	int i;
@@ -1608,12 +1618,13 @@ static bool pdo_scan_adsp_ufcs_pdo_set(unsigned long fn)
 			strb_cnt++;
 		}
 		if (w == A64_MOV_W0_NEG1) {
-			err_off = i * 4;
+			if (err_cnt < 4)
+				err_offs[err_cnt] = i * 4;
 			err_cnt++;
 		}
 	}
 
-	if (strb_cnt != 1 || err_cnt != 1 || ready_rn < 19 || ready_rn > 28 || err_off <= 0)
+	if (strb_cnt != 1 || err_cnt < 1 || err_cnt > 2 || ready_rn < 19 || ready_rn > 28)
 		return false;
 
 	for (i = 4; i < n_insns; i++) {
@@ -1658,10 +1669,28 @@ static bool pdo_scan_adsp_ufcs_pdo_set(unsigned long fn)
 				}
 			}
 		}
+		loop_pos = i * 4;
 		loop_cnt++;
 	}
 
 	if (loop_cnt != 1)
+		return false;
+
+	if (err_cnt == 1) {
+		err_off = err_offs[0];
+	} else {
+		/* 一加 15 oplus_hal_adsp.c 存在两处 return -1（写属性失败 / 等待超时）；
+		 * 优先选择位于 msleep(20) 等待循环之后的超时返回点。 */
+		for (i = err_cnt - 1; i >= 0; i--) {
+			if (err_offs[i] > loop_pos) {
+				err_off = err_offs[i];
+				break;
+			}
+		}
+		if (err_off <= 0)
+			err_off = err_offs[err_cnt - 1];
+	}
+	if (err_off <= 0)
 		return false;
 
 	g_pdo_err_off    = err_off;
@@ -1917,4 +1946,4 @@ static void __exit cvchg_exit(void)
 module_init(cvchg_init);
 module_exit(cvchg_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("OnePlus 13 CV charge helper: ladder rewrite + full-vote block + WARM 50C rewrite + UFCS PDO recovery");
+MODULE_DESCRIPTION("OnePlus 15 (SM8850 / Linux 6.12) CV charge helper: ladder rewrite + full-vote block + WARM 50C rewrite + UFCS PDO recovery");
