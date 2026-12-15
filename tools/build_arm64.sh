@@ -6,7 +6,7 @@
 # ============================================================================
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:/usr/local/bin:/usr/bin:/bin${PATH:+:$PATH}"
 TARGET="${TARGET:-aarch64-unknown-linux-musl}"
 
 cargo build --release --target "$TARGET"

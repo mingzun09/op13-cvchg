@@ -1,0 +1,178 @@
+name: Build & Release OnePlus 15 cvchg (Rust)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional tag (e.g. v2.0.0) to create/update a formal GitHub Release"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install AArch64 cross-linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu file
+
+      - name: Setup Rust stable & aarch64-unknown-linux-musl target
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add aarch64-unknown-linux-musl
+          rustc --version
+          cargo --version
+
+      - name: Run Rust unit & integration tests
+        run: cargo test --locked --verbose
+
+      - name: Cross-compile static aarch64-unknown-linux-musl binary
+        run: |
+          bash tools/build_arm64.sh
+          file 产物/cvchg/bin/cvchg
+          readelf -h 产物/cvchg/bin/cvchg
+          readelf -l 产物/cvchg/bin/cvchg
+          if readelf -l 产物/cvchg/bin/cvchg | grep -q INTERP; then
+            echo "::error::bin/cvchg must not contain PT_INTERP"
+            exit 1
+          fi
+
+      - name: Audit shell scripts, WebUI JS syntax, and 4-locale i18n parity
+        run: |
+          sh -n 产物/cvchg/service.sh
+          sh -n 产物/cvchg/post-fs-data.sh
+          sh -n 产物/cvchg/uninstall.sh
+          sh -n 产物/cvchg/customize.sh
+          sh -n 产物/cvchg/bin/webui.sh
+          bash -n tools/build_arm64.sh
+          bash -n src/build.sh
+          node -c 产物/cvchg/webroot/i18n.js
+          node -c 产物/cvchg/webroot/app.js
+          node <<'EOF'
+          const fs = require("fs");
+          const vm = require("vm");
+          const base = "产物/cvchg/webroot";
+          const i18nSrc = fs.readFileSync(base + "/i18n.js", "utf8");
+          const htmlSrc = fs.readFileSync(base + "/index.html", "utf8");
+          const appSrc = fs.readFileSync(base + "/app.js", "utf8");
+          const sandbox = {
+            window: {},
+            localStorage: { getItem: () => null, setItem: () => {} },
+            navigator: { languages: ["zh-CN"], language: "zh-CN" },
+            document: { documentElement: {}, querySelectorAll: () => [], getElementById: () => null },
+          };
+          vm.runInNewContext(i18nSrc, sandbox);
+          const { DICT, SUPPORTED } = sandbox.window.CVCHG_I18N;
+          const baseKeys = new Set(Object.keys(DICT["zh-CN"]));
+          let err = 0;
+          for (const loc of SUPPORTED) {
+            const ks = new Set(Object.keys(DICT[loc]));
+            const missing = [...baseKeys].filter((k) => !ks.has(k));
+            const extra = [...ks].filter((k) => !baseKeys.has(k));
+            if (missing.length || extra.length) {
+              console.error(`Locale ${loc} mismatch: missing=${missing} extra=${extra}`);
+              err++;
+            }
+          }
+          for (const k of baseKeys) {
+            const vars = (s) => [...String(s).matchAll(/\{([a-zA-Z0-9_]+)\}/g)].map((m) => m[1]).sort().join(",");
+            const bv = vars(DICT["zh-CN"][k]);
+            for (const loc of SUPPORTED) {
+              if (vars(DICT[loc][k]) !== bv) {
+                console.error(`Placeholder mismatch on ${k} in ${loc}`);
+                err++;
+              }
+            }
+          }
+          for (const m of htmlSrc.matchAll(/data-i18n(?:-(?:title|aria|placeholder))?="([^"]+)"/g)) {
+            if (!baseKeys.has(m[1])) { console.error("Missing HTML i18n key:", m[1]); err++; }
+          }
+          for (const m of appSrc.matchAll(/\bt\(\s*["']([a-zA-Z0-9_.]+)["']/g)) {
+            if (!m[1].endsWith(".") && !baseKeys.has(m[1])) { console.error("Missing JS i18n key:", m[1]); err++; }
+          }
+          if (err) process.exit(1);
+          console.log(`i18n audit passed: ${SUPPORTED.join(", ")} (${baseKeys.size} keys each)`);
+          EOF
+
+      - name: Package KernelSU / Magisk flashable zip
+        run: |
+          python3 build.py
+          MOD_VER=$(awk -F= '$1=="version"{print $2; exit}' 产物/cvchg/module.prop | tr -d '\r ')
+          MOD_CODE=$(awk -F= '$1=="versionCode"{print $2; exit}' 产物/cvchg/module.prop | tr -d '\r ')
+          ZIP_PATH="产物/cvchg-op15-${MOD_VER}.zip"
+          SHA_PATH="${ZIP_PATH}.sha256"
+          BIN_BYTES=$(stat -c %s 产物/cvchg/bin/cvchg)
+          ZIP_SHA=$(awk '{print $1}' "$SHA_PATH")
+          {
+            echo "MOD_VER=${MOD_VER}"
+            echo "MOD_CODE=${MOD_CODE}"
+            echo "ZIP_PATH=${ZIP_PATH}"
+            echo "SHA_PATH=${SHA_PATH}"
+            echo "BIN_BYTES=${BIN_BYTES}"
+            echo "ZIP_SHA=${ZIP_SHA}"
+          } >> "$GITHUB_ENV"
+          ls -lh "$ZIP_PATH" "$SHA_PATH"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cvchg-op15-${{ env.MOD_VER }}
+          path: |
+            ${{ env.ZIP_PATH }}
+            ${{ env.SHA_PATH }}
+          retention-days: 30
+
+      - name: Publish formal GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}"
+          cat > release_notes.md <<EOF
+          ## OnePlus 15 多协议恒压充电控制模块 \`cvchg\` ${TAG}（Rust Edition）
+
+          适用设备：**OnePlus 15（\`PLK110\` / \`CPH2745\` / \`CPH2747\`，SM8850 / Linux 6.12）**，兼容 KernelSU / KernelSU-Next / SukiSU / APatch / Magisk。
+
+          ### 核心更新
+          - **纯静态 Rust 核心（0 外部依赖）**：单一 \`aarch64-unknown-linux-musl\` 原生静态二进制（\`${BIN_BYTES} B\`，无 \`PT_INTERP\`，64 KB 段对齐，兼容 Android 16 4 KB / 16 KB 页），完整替代旧版 Shell 控制器、公共库、WebUI 脚本与独立 \`charger_wait\`。
+          - **一加 15 深度适配**：基于官方开源内核（\`OnePlusOSS\` SM8850）对齐 UFCS 120W（10900 mA）/ PPS 55W（5000 mA）与 2S 7300 mAh 电芯参数；未加载 Linux 6.12 \`cvchg.ko\` 时自动将 PPS 生效目标钳制至 \`<= 4465 mV\` 避开 4475 mV 末档掉 5V。
+          - **多语言 MIUIX WebUI（i18n）**：内置 **简体中文 / 繁體中文 / English / 日本語** 四语实时切换，兼容三参数/两参数/单参数 \`ksu.exec\` 桥接，新增动态机型、UFCS PDO 状态与读取错误详情提示。
+          - **稳定性与安全加固**：
+            - 修复祖先进程互斥误判、僵尸进程误判与 \`MODDIR\` 尾斜杠失配；
+            - 新增 \`service-daemon\` 二次派生脱离会话启动、\`SIGHUP\`/\`SIGPIPE\` 免疫与原生 POSIX \`kill(2)\`；
+            - 启用 \`panic = "unwind"\` + \`Controller Drop\` / \`catch_unwind\` 异常自动释放全部 votable 投票与壳温注入；
+            - 新增单芯电压 \`2500..=5200 mV\` 量纲护栏，防止异常总压/微伏读数误触发 FAILSAFE。
+
+          ### 安装说明
+          1. 下载下方 \`$(basename "$ZIP_PATH")\`，在 KernelSU / APatch / Magisk 管理器中刷入并重启设备（覆盖升级自动保留 \`cvchg.conf\` 与 \`logs/\`）。
+          2. 本包默认不含旧版 Linux 6.6 \`cvchg.ko\`，用户态恒压控制、速度型 PI 闭环温控、壳温注入、PLC 旁路让渡与多语言 WebUI 均可直接独立运行；如需全部内核钩子，可参考 README 使用一加 15 Linux 6.12 内核树自行编译 \`cvchg.ko\`。
+
+          ### 校验信息
+          - **版本**：\`${MOD_VER}\`（\`versionCode=${MOD_CODE}\`）
+          - **刷机包 SHA-256**：\`${ZIP_SHA}\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP_PATH" "$SHA_PATH" --clobber
+            gh release edit "$TAG" --title "cvchg ${TAG} (OnePlus 15 Rust Edition)" --notes-file release_notes.md --draft=false --prerelease=false
+          else
+            gh release create "$TAG" "$ZIP_PATH" "$SHA_PATH" \
+              --title "cvchg ${TAG} (OnePlus 15 Rust Edition)" \
+              --notes-file release_notes.md
+          fi
