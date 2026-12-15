@@ -31,7 +31,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu file \
-            bc bison flex libelf-dev libssl-dev kmod cpio
+            bc bison flex libelf-dev libdw-dev libssl-dev pkg-config kmod cpio
           sudo apt-get install -y --no-install-recommends python3-pyelftools \
             || python3 -m pip install --break-system-packages pyelftools
           if sudo apt-get install -y --no-install-recommends clang-19 lld-19 llvm-19; then
