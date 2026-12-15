@@ -107,10 +107,11 @@ jobs:
           python3 tools/gen_op15_symvers.py "$KT/gki/aarch64/abi.stg" "$KT/Module.symvers"
           EXPECTED_TM_SIZE=0x640 EXPECTED_INIT_OFF=0x188 EXPECTED_EXIT_OFF=0x5f8 \
             KT="$KT" LLVM_BIN="$LLVM_BIN" bash src/build.sh
-          echo "== Verify Clang KCFI + SCS flags on cvchg.o =="
+          echo "== Verify Clang KCFI + PAC/Dynamic-SCS flags on cvchg.o =="
+          grep -oE -- '(-fsanitize=kcfi|-fsanitize-cfi-icall-experimental-normalize-integers|-mbranch-protection=[^ ]+)' build/_build_cvchg/.cvchg.o.cmd | sort -u
           grep -q -- '-fsanitize=kcfi' build/_build_cvchg/.cvchg.o.cmd
           grep -q -- '-fsanitize-cfi-icall-experimental-normalize-integers' build/_build_cvchg/.cvchg.o.cmd
-          grep -q -- '-fsanitize=shadow-call-stack' build/_build_cvchg/.cvchg.o.cmd
+          grep -q -- '-mbranch-protection=pac-ret' build/_build_cvchg/.cvchg.o.cmd
           modinfo 产物/cvchg/bin/cvchg.ko
           VERMAGIC=$(modinfo -F vermagic 产物/cvchg/bin/cvchg.ko)
           echo "KO_VERMAGIC=${VERMAGIC}" >> "$GITHUB_ENV"
