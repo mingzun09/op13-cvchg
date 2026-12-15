@@ -7,7 +7,7 @@
 ![Rust](https://img.shields.io/badge/Core-Pure%20Rust%20(0%20deps%2C%20musl%20static)-orange)
 ![WebUI](https://img.shields.io/badge/WebUI-zh--CN%20%7C%20zh--TW%20%7C%20en%20%7C%20ja-green)
 
-本项目移植并重构自 [`mingzun09/op13-cvchg`](https://github.com/mingzun09/op13-cvchg)，当前版本 **`v2.0.1`**（`versionCode=101`），支持 `updateJson` 在线检查更新，适用于 **KernelSU / KernelSU-Next / SukiSU / APatch / Magisk**。
+本项目移植并重构自 [`mingzun09/op13-cvchg`](https://github.com/mingzun09/op13-cvchg)，当前版本 **`v2.0.2`**（`versionCode=102`），支持 `updateJson` 在线检查更新，适用于 **KernelSU / KernelSU-Next / SukiSU / APatch / Magisk**。
 
 **不刷分区、不改 `dtbo`、不修改原厂 `oplus_chg_v2.ko` 镜像**：全部控制完全发生在运行期且可逆——通过 **Rust 原生 `/proc/oplus-votable` 恒压与闭环温控控制器**（及可选的 Linux 6.12 运行期内核辅助模块 `cvchg.ko`），接管 **UFCS（`15`，最高 120W / 10900 mA）** 与 **PPS（`8`，最高 55W / 5000 mA）**，而 **SVOOC（`14`）与 PD（`6`）自动旁路交还原厂**。停用、卸载、系统旁路充电（PLC）或触发高温退回（`>= 50.0°C`）时无残留交还原厂（电芯过压红线 `FAILSAFE=4575 mV` 锁存除外）。
 

@@ -10,7 +10,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const MODULE_VERSION: &str = "v2.0.1";
+pub const MODULE_VERSION: &str = "v2.0.2";
 pub const UFCS_CAP_MAX: i64 = 13700;
 
 /// Active module control votables (9 nodes).

@@ -1,5 +1,13 @@
 # 更新日志（Changelog）
 
+## v2.0.2 (versionCode 102)
+- **紧急修复一加 15（Linux 6.12 / android16-6.12 GKI）`bin/cvchg.ko` 加载触发内核崩溃问题**：
+  - 修复 KCFI ABI 缺失：CI 构建内核模块时显式开启 `CONFIG_CFI_ICALL_NORMALIZE_INTEGERS=y`（`-fsanitize-cfi-icall-experimental-normalize-integers`）与 `CONFIG_EXTENDED_MODVERSIONS=y`，完全对齐真机严格 KCFI 策略；
+  - 修复 `struct module` 24 字节偏移错位：CI 安装 `dwarves`（`pahole`）以保留 `CONFIG_DEBUG_INFO_BTF_MODULES=y`，并通过硬性门禁校验 `this_module_size=0x640`、`init_module@0x0188`、`cleanup_module@0x05f8`（与官方 `gki/aarch64/abi.stg` 逐字节一致）；
+  - 修复 `vote` 同名符号碰撞：`src/cvchg.c` 全部 8 个 kprobe 符号显式限定 `oplus_chg_v2:` 前缀，彻底避免误挂 `sched_walt:vote`。
+- **新增 `insmod` 崩溃防循环熔断机制**：
+  - 守护进程加载 `cvchg.ko` 前落盘并 `fsync` 哨兵文件 `logs/.ko_insmod_pending`（绑定 `cvchg.ko` 大小/时间戳与内核 `osrelease`）；若未来系统 OTA 变更内核 ABI 导致加载异常，下次开机自动降级为用户态恒压温控模式，避免循环重启。
+
 ## v2.0.1 (versionCode 101)
 - **内置一加 15（Linux 6.12 / android16-6.12 GKI）预编译内核辅助模块 `bin/cvchg.ko`**：
   - 基于一加官方开源仓库 `OnePlusOSS/android_kernel_common_oneplus_sm8850`（`gki_defconfig` + `CONFIG_CFI_CLANG=y` + 官方冻结 `gki/aarch64/abi.stg` KMI-6 CRC）编译；

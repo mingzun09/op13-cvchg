@@ -31,7 +31,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu file \
-            bc bison flex libelf-dev libdw-dev libssl-dev pkg-config kmod cpio
+            bc bison flex libelf-dev libdw-dev libssl-dev pkg-config kmod cpio dwarves
           sudo apt-get install -y --no-install-recommends python3-pyelftools \
             || python3 -m pip install --break-system-packages pyelftools
           if sudo apt-get install -y --no-install-recommends clang-19 lld-19 llvm-19; then
@@ -78,11 +78,37 @@ jobs:
             --disable CONFIG_RUST \
             --disable CONFIG_ANDROID_BINDER_IPC_RUST \
             --disable CONFIG_ASHMEM_RUST \
-            --disable CONFIG_RUST_INLINE_HELPERS
+            --disable CONFIG_RUST_INLINE_HELPERS \
+            --enable CONFIG_CFI_ICALL_NORMALIZE_INTEGERS \
+            --enable CONFIG_EXTENDED_MODVERSIONS
           make -C "$KT" ARCH=arm64 LLVM=1 olddefconfig
+          echo "== Verify exact OnePlus 15 GKI ABI flags in $KT/.config =="
+          for cfg in \
+            '^CONFIG_CFI_CLANG=y$' \
+            '^CONFIG_CFI_ICALL_NORMALIZE_INTEGERS=y$' \
+            '^# CONFIG_CFI_PERMISSIVE is not set$' \
+            '^CONFIG_SHADOW_CALL_STACK=y$' \
+            '^CONFIG_DEBUG_INFO_BTF=y$' \
+            '^CONFIG_DEBUG_INFO_BTF_MODULES=y$' \
+            '^CONFIG_MODVERSIONS=y$' \
+            '^CONFIG_EXTENDED_MODVERSIONS=y$' \
+            '^CONFIG_KUNIT=m$' \
+            '^CONFIG_DYNAMIC_DEBUG_CORE=y$' \
+            '^CONFIG_MODULE_SIG=y$'; do
+            grep -qE "$cfg" "$KT/.config" || {
+              echo "::error::Missing required OnePlus 15 ABI config: $cfg"
+              grep -E 'CONFIG_(CFI|SHADOW_CALL|DEBUG_INFO_BTF|MODVERSIONS|EXTENDED_MODVERSIONS|KUNIT|DYNAMIC_DEBUG_CORE|MODULE_SIG)' "$KT/.config" || true
+              exit 1
+            }
+          done
           make -C "$KT" ARCH=arm64 LLVM=1 -j"$(nproc)" modules_prepare
           python3 tools/gen_op15_symvers.py "$KT/gki/aarch64/abi.stg" "$KT/Module.symvers"
-          KT="$KT" LLVM_BIN="$LLVM_BIN" bash src/build.sh
+          EXPECTED_TM_SIZE=0x640 EXPECTED_INIT_OFF=0x188 EXPECTED_EXIT_OFF=0x5f8 \
+            KT="$KT" LLVM_BIN="$LLVM_BIN" bash src/build.sh
+          echo "== Verify Clang KCFI + SCS flags on cvchg.o =="
+          grep -q -- '-fsanitize=kcfi' build/_build_cvchg/.cvchg.o.cmd
+          grep -q -- '-fsanitize-cfi-icall-experimental-normalize-integers' build/_build_cvchg/.cvchg.o.cmd
+          grep -q -- '-fsanitize=shadow-call-stack' build/_build_cvchg/.cvchg.o.cmd
           modinfo 产物/cvchg/bin/cvchg.ko
           VERMAGIC=$(modinfo -F vermagic 产物/cvchg/bin/cvchg.ko)
           echo "KO_VERMAGIC=${VERMAGIC}" >> "$GITHUB_ENV"
@@ -206,11 +232,13 @@ jobs:
           适用设备：**OnePlus 15（\`PLK110\` / \`CPH2745\` / \`CPH2747\`，SM8850 / Linux 6.12 / android16-6.12 GKI）**，兼容 KernelSU / KernelSU-Next / SukiSU / APatch / Magisk。
 
           ### 核心更新
-          - **内置一加 15 Linux 6.12 \`bin/cvchg.ko\`（\`${KO_BYTES} B\`）**：
-            - 基于官方开源内核 \`OnePlusOSS/android_kernel_common_oneplus_sm8850\`（\`gki_defconfig\` + \`CONFIG_CFI_CLANG=y\` + 官方冻结 \`gki/aarch64/abi.stg\` KMI-6 CRC）编译；
-            - 刷入重启后自动启用全部 4 项运行期可逆内核钩子：\`warm_hook\`（WARM 44.0→50.0°C）、\`full_hook\`（满充票拦截）、\`ladder_hook\`（阶梯末档改写）与 \`pdo_hook\`（UFCS ADSP PDO 超时自愈）。
-          - **新增在线更新（\`updateJson\`）**：\`module.prop\` 已接入 \`updateJson\`，管理器可直接检测后续更新与查看 \`changelog.md\`。
-          - **纯静态 Rust 核心（0 外部依赖）**：\`aarch64-unknown-linux-musl\` 原生静态二进制（\`${BIN_BYTES} B\`，无 \`PT_INTERP\`，64 KB 段对齐）+ MIUIX 四语言 WebUI（简体中文 / 繁體中文 / English / 日本語）。
+          - **修复一加 15（Linux 6.12 / android16-6.12 GKI）\`bin/cvchg.ko\`（\`${KO_BYTES} B\`）开机崩溃问题**：
+            - 对齐真机完整 KCFI 与 \`struct module\` ABI：显式启用 \`CONFIG_CFI_ICALL_NORMALIZE_INTEGERS=y\`（\`-fsanitize-cfi-icall-experimental-normalize-integers\`）、\`CONFIG_EXTENDED_MODVERSIONS=y\` 并安装 \`dwarves\`（\`pahole\`）保留 \`CONFIG_DEBUG_INFO_BTF_MODULES=y\`；
+            - CI 硬性门禁已校验 \`this_module_size=0x640\`、\`init_module@0x0188\`、\`cleanup_module@0x05f8\`（与官方 \`gki/aarch64/abi.stg\` 逐字节一致）及 Clang KCFI/SCS 编译参数；
+            - \`src/cvchg.c\` 全部 8 个 kprobe 符号显式限定 \`oplus_chg_v2:\` 前缀（彻底杜绝与 \`sched_walt:vote\` 的同名符号碰撞）；
+            - 守护进程新增一次性 \`insmod\` 崩溃防循环哨兵（\`logs/.ko_insmod_pending\`），若未来系统 OTA 变更内核 ABI 导致加载异常，下次重启自动降级为用户态模式不卡开机。
+          - **完整运行期可逆内核钩子**：\`warm_hook\`（WARM 44.0→50.0°C）、\`full_hook\`（满充票拦截）、\`ladder_hook\`（阶梯末档改写）与 \`pdo_hook\`（UFCS ADSP PDO 超时自愈）。
+          - **纯静态 Rust 核心（0 外部依赖）**：\`aarch64-unknown-linux-musl\` 原生静态二进制（\`${BIN_BYTES} B\`，无 \`PT_INTERP\`，64 KB 段对齐）+ MIUIX 四语言 WebUI（简体中文 / 繁體中文 / English / 日本語）+ \`updateJson\` 在线更新。
 
           ### 安装说明
           1. 下载下方 \`$(basename "$ZIP_PATH")\`，在 KernelSU / APatch / Magisk 管理器中直接覆盖刷入并重启设备（自动保留既有 \`cvchg.conf\` 与 \`logs/\`）。

@@ -262,7 +262,7 @@ static int vote_pre(struct kprobe *kp, struct pt_regs *regs)
 }
 
 static struct kprobe vote_kp = {
-	.symbol_name = "vote",
+	.symbol_name = "oplus_chg_v2:vote",
 	.pre_handler = vote_pre,
 };
 
@@ -502,7 +502,7 @@ static bool cv_has_stride(unsigned long fn)
 static int cv_resolve_puc(void)
 {
 	static const unsigned long gd_offs[] = { 0x40, 0x38, 0x48, 0x30 };
-	struct kprobe anchor = { .symbol_name = "puc2_strategy_register" };
+	struct kprobe anchor = { .symbol_name = "oplus_chg_v2:puc2_strategy_register" };
 	unsigned long an, desc, gd = 0, matched_off = 0;
 	int doff = 0, i;
 
@@ -878,7 +878,7 @@ static bool puc_entry_ok(u32 insn)
 }
 
 static struct kprobe puc_kp = {
-	.symbol_name = "puc_strategy_get_data",
+	.symbol_name = "oplus_chg_v2:puc_strategy_get_data",
 	.offset      = PUC_DUP_DELTA,
 	.pre_handler = puc_pre,
 };
@@ -1381,19 +1381,19 @@ static int warm_pps_ac_pre(struct kprobe *kp, struct pt_regs *regs)
 }
 
 static struct kprobe warm_ufcs_mon_kp = {
-	.symbol_name = "oplus_ufcs_monitor_work",
+	.symbol_name = "oplus_chg_v2:oplus_ufcs_monitor_work",
 	.pre_handler = warm_ufcs_mon_pre,
 };
 static struct kprobe warm_ufcs_gw_kp = {
-	.symbol_name = "oplus_ufcs_gauge_update_work",
+	.symbol_name = "oplus_chg_v2:oplus_ufcs_gauge_update_work",
 	.pre_handler = warm_ufcs_gw_pre,
 };
 static struct kprobe warm_pps_mon_kp = {
-	.symbol_name = "oplus_pps_monitor_work",
+	.symbol_name = "oplus_chg_v2:oplus_pps_monitor_work",
 	.pre_handler = warm_pps_mon_pre,
 };
 static struct kprobe warm_pps_ac_kp = {
-	.symbol_name = "oplus_pps_charge_allow_check",
+	.symbol_name = "oplus_chg_v2:oplus_pps_charge_allow_check",
 	.pre_handler = warm_pps_ac_pre,
 };
 
@@ -1504,7 +1504,7 @@ static void __init warm_init_hooks(void)
 	int delta;
 
 	/* ---- UFCS ---- */
-	fn_mon = warm_sym_addr("oplus_ufcs_monitor_work");
+	fn_mon = warm_sym_addr("oplus_chg_v2:oplus_ufcs_monitor_work");
 	if (fn_mon && warm_scan_monitor_work(fn_mon, &g_ufcs_mon_nh, &g_ufcs_mon_def)) {
 		delta = g_ufcs_mon_nh - g_ufcs_mon_def;
 		if (register_kprobe(&warm_ufcs_mon_kp) == 0) {
@@ -1512,7 +1512,7 @@ static void __init warm_init_hooks(void)
 			pr_info("cvchg: warm ufcs_mon @ %px (nh=%#x def=%#x delta=%#x)\n",
 				warm_ufcs_mon_kp.addr, g_ufcs_mon_nh, g_ufcs_mon_def, delta);
 		}
-		fn_aux = warm_sym_addr("oplus_ufcs_gauge_update_work");
+		fn_aux = warm_sym_addr("oplus_chg_v2:oplus_ufcs_gauge_update_work");
 		if (fn_aux && warm_scan_sub10(fn_aux, &g_ufcs_gw_nh) && g_ufcs_gw_nh > delta) {
 			g_ufcs_gw_def = g_ufcs_gw_nh - delta;
 			if (register_kprobe(&warm_ufcs_gw_kp) == 0) {
@@ -1526,7 +1526,7 @@ static void __init warm_init_hooks(void)
 	}
 
 	/* ---- PPS ---- */
-	fn_mon = warm_sym_addr("oplus_pps_monitor_work");
+	fn_mon = warm_sym_addr("oplus_chg_v2:oplus_pps_monitor_work");
 	if (fn_mon && warm_scan_monitor_work(fn_mon, &g_pps_mon_nh, &g_pps_mon_def)) {
 		delta = g_pps_mon_nh - g_pps_mon_def;
 		if (register_kprobe(&warm_pps_mon_kp) == 0) {
@@ -1534,7 +1534,7 @@ static void __init warm_init_hooks(void)
 			pr_info("cvchg: warm pps_mon  @ %px (nh=%#x def=%#x delta=%#x)\n",
 				warm_pps_mon_kp.addr, g_pps_mon_nh, g_pps_mon_def, delta);
 		}
-		fn_aux = warm_sym_addr("oplus_pps_charge_allow_check");
+		fn_aux = warm_sym_addr("oplus_chg_v2:oplus_pps_charge_allow_check");
 		if (fn_aux && warm_scan_sub10(fn_aux, &g_pps_ac_nh) && g_pps_ac_nh > delta) {
 			g_pps_ac_def = g_pps_ac_nh - delta;
 			if (register_kprobe(&warm_pps_ac_kp) == 0) {
@@ -1801,7 +1801,7 @@ MODULE_PARM_DESC(pdo_stat, "read: ok err_off ready_rn ready_imm online_off has_e
 
 static void __init pdo_init_hook(void)
 {
-	unsigned long fn = warm_sym_addr("oplus_chg_adsp_ufcs_pdo_set");
+	unsigned long fn = warm_sym_addr("oplus_chg_v2:oplus_chg_adsp_ufcs_pdo_set");
 	int ret;
 
 	if (!fn || !pdo_scan_adsp_ufcs_pdo_set(fn)) {
@@ -1842,7 +1842,7 @@ static int __init cvchg_init(void)
 
 	/* 钩子 A：阶梯末档改写。先确定注入点（锚点自定位 / 手工 delta） */
 	if (ladder_dup_delta > 0) {
-		puc_kp.symbol_name = "puc_strategy_get_data";
+		puc_kp.symbol_name = "oplus_chg_v2:puc_strategy_get_data";
 		puc_kp.offset = (unsigned int)ladder_dup_delta;
 		g_ladder_src = 2;
 		pr_warn("cvchg: 使用手工 delta %#x\n", ladder_dup_delta);

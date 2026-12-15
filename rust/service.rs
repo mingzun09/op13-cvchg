@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use crate::config::Config;
 use crate::netlink::wait_for_charger;
@@ -387,23 +387,61 @@ pub fn run_service(env: SysEnv) -> i32 {
     }
 
     // Optional kernel helper module load (cvchg.ko built for Linux 6.12 / OnePlus 15)
+    // With one-shot crash-loop guard: if a previous boot panicked inside insmod for this exact
+    // (cvchg.ko size:mtime + kernel osrelease), skip insmod and run safely in userspace-only mode.
     let ko_path = env.mod_dir.join("bin/cvchg.ko");
+    let ko_guard = env.log_dir.join(".ko_insmod_pending");
     if cvchg_loaded(&env) {
+        let _ = fs::remove_file(&ko_guard);
         append_log(&log_path, "cvchg.ko already loaded");
     } else if ko_path.is_file() {
-        let rc = Command::new(find_cmd("insmod"))
-            .arg(&ko_path)
-            .output()
-            .map(|o| {
-                let err = String::from_utf8_lossy(&o.stderr);
-                if !err.trim().is_empty() {
-                    append_log(&log_path, &format!("insmod stderr: {}", err.trim()));
-                }
-                o.status.code().unwrap_or(-1)
-            })
-            .unwrap_or(-1);
-        append_log(&log_path, &format!("insmod cvchg.ko rc={}", rc));
+        let ko_meta = fs::metadata(&ko_path).ok();
+        let ko_len = ko_meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let ko_mtime = ko_meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let osrel = read_trimmed(Path::new("/proc/sys/kernel/osrelease")).unwrap_or_default();
+        let ko_sig = format!("{}:{}:{}", ko_len, ko_mtime, osrel);
+        let prev_sig = read_trimmed(&ko_guard).unwrap_or_default();
+
+        if !prev_sig.is_empty() && prev_sig == ko_sig {
+            append_log(
+                &log_path,
+                &format!(
+                    "skipping insmod cvchg.ko: previous boot did not return from insmod ({}); running in userspace-only mode (delete {} or update module/kernel to retry)",
+                    ko_sig,
+                    ko_guard.display()
+                ),
+            );
+        } else {
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&ko_guard)
+            {
+                let _ = writeln!(f, "{}", ko_sig);
+                let _ = f.sync_all();
+            }
+            let rc = Command::new(find_cmd("insmod"))
+                .arg(&ko_path)
+                .output()
+                .map(|o| {
+                    let err = String::from_utf8_lossy(&o.stderr);
+                    if !err.trim().is_empty() {
+                        append_log(&log_path, &format!("insmod stderr: {}", err.trim()));
+                    }
+                    o.status.code().unwrap_or(-1)
+                })
+                .unwrap_or(-1);
+            let _ = fs::remove_file(&ko_guard);
+            append_log(&log_path, &format!("insmod cvchg.ko rc={}", rc));
+        }
     } else {
+        let _ = fs::remove_file(&ko_guard);
         append_log(
             &log_path,
             "cvchg.ko not present (userspace-only mode active; compile Linux 6.12 cvchg.ko to arm hooks)",

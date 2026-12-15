@@ -150,6 +150,25 @@ with open(sys.argv[1], 'rb') as f:
     elif tm_size == 0:
         sys.stderr.write('错误: this_module 大小为 0\n')
         sys.exit(1)
+
+    rela_tm = ef.get_section_by_name('.rela.gnu.linkonce.this_module')
+    symtab = ef.get_section_by_name('.symtab')
+    if rela_tm is not None and symtab is not None:
+        rel_map = {}
+        for rel in rela_tm.iter_relocations():
+            sname = symtab.get_symbol(rel['r_info_sym']).name
+            rel_map[sname] = rel['r_offset']
+            print('   this_module_reloc %s @ %#x' % (sname, rel['r_offset']))
+        exp_init = os.environ.get('EXPECTED_INIT_OFF', '').strip()
+        if exp_init and rel_map.get('init_module') != int(exp_init, 0):
+            sys.stderr.write('错误: init_module 偏移为 %s（期望 %s），struct module ABI 不匹配\n' % (
+                hex(rel_map['init_module']) if 'init_module' in rel_map else 'missing', exp_init))
+            sys.exit(1)
+        exp_exit = os.environ.get('EXPECTED_EXIT_OFF', '').strip()
+        if exp_exit and rel_map.get('cleanup_module') != int(exp_exit, 0):
+            sys.stderr.write('错误: cleanup_module 偏移为 %s（期望 %s），struct module ABI 不匹配\n' % (
+                hex(rel_map['cleanup_module']) if 'cleanup_module' in rel_map else 'missing', exp_exit))
+            sys.exit(1)
 PY
 }
 
