@@ -13,12 +13,13 @@ use std::time::Duration;
 use crate::config::Config;
 use crate::power::cap_for_proto;
 use crate::sys::{
-    clear_all_forces, clear_kernel_hooks, cv_set, epoch_secs, epoch_secs_f64, format_hms,
-    ht_hold_clear, ht_hold_exists, ht_hold_is_active, ht_hold_set, mmi_restore, now_ms,
-    parse_kernel_bool, pid_alive, plc_bypass_status, read_battery_log, read_num_val,
-    read_proc_cmdline, read_trimmed, set_disable_node, shell_temp_inject_active,
-    shell_temp_inject_clear, shell_temp_inject_set, sync_plc_force_buck, sync_protocol_disables,
-    vset, write_atomic, BatteryLog, SysEnv, MODULE_VERSION, VOT_NODES,
+    classify_module_argv, clear_all_forces, clear_kernel_hooks, cv_set, cvchg_loaded, epoch_secs,
+    epoch_secs_f64, find_cmd, format_hms, ht_hold_clear, ht_hold_exists, ht_hold_is_active,
+    ht_hold_set, is_valid_cell_vbat_mv, mmi_restore, now_ms, parse_kernel_bool, pid_alive,
+    plc_bypass_status, read_battery_log, read_num_val, read_proc_argv, read_trimmed,
+    set_disable_node, shell_temp_inject_active, shell_temp_inject_clear, shell_temp_inject_set,
+    sync_plc_force_buck, sync_protocol_disables, vset, write_atomic, BatteryLog, SysEnv,
+    MODULE_VERSION, VOT_NODES,
 };
 
 const INTEGRAL_CLAMP: i64 = 200;
@@ -27,8 +28,11 @@ const MAX_STEP_EMERG_PCT: i64 = 8;
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "linux")]
+const SIG_IGN: usize = 1;
+
+#[cfg(target_os = "linux")]
 extern "C" {
-    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    fn signal(sig: i32, handler: usize) -> usize;
 }
 
 #[cfg(target_os = "linux")]
@@ -40,9 +44,10 @@ extern "C" fn handle_signal(_sig: i32) {
 fn install_signal_handlers() {
     STOP_REQUESTED.store(false, Ordering::SeqCst);
     unsafe {
-        signal(2, handle_signal);  // SIGINT
-        signal(15, handle_signal); // SIGTERM
-        signal(1, handle_signal);  // SIGHUP
+        signal(1, SIG_IGN); // SIGHUP
+        signal(13, SIG_IGN); // SIGPIPE
+        signal(2, handle_signal as *const () as usize); // SIGINT
+        signal(15, handle_signal as *const () as usize); // SIGTERM
     }
 }
 
@@ -71,9 +76,16 @@ pub struct EffThresholds {
     pub ladder_mv: i64,
 }
 
-pub fn compute_eff_thresholds(cfg: &Config, chgtype: i64) -> EffThresholds {
+pub fn compute_eff_thresholds_with_ladder(
+    cfg: &Config,
+    chgtype: i64,
+    ladder_available: bool,
+) -> EffThresholds {
     let (sp, warn, stop, vmax, hred, vcv) = if chgtype == 8 {
-        let sp = cfg.pps_setpoint.min(cfg.setpoint);
+        let mut sp = cfg.pps_setpoint.min(cfg.setpoint);
+        if !ladder_available && sp > 4465 {
+            sp = 4465;
+        }
         let warn = (sp - 55).min(cfg.warn_zone).max(4200);
         let stop = (sp - 20).min(cfg.stop_zone).max(warn + 1);
         let vmax = (sp + 5).min(cfg.volt_max);
@@ -107,6 +119,10 @@ pub fn compute_eff_thresholds(cfg: &Config, chgtype: i64) -> EffThresholds {
         vbat_cv_only: vcv,
         ladder_mv,
     }
+}
+
+pub fn compute_eff_thresholds(cfg: &Config, chgtype: i64) -> EffThresholds {
+    compute_eff_thresholds_with_ladder(cfg, chgtype, true)
 }
 
 pub fn high_v_mv(chgtype: i64) -> i64 {
@@ -597,7 +613,7 @@ struct InstanceLock {
 }
 
 impl InstanceLock {
-    fn acquire(dir: PathBuf) -> Option<Self> {
+    fn acquire(dir: PathBuf, mod_dir: &str) -> Option<Self> {
         let my_pid = std::process::id();
         if let Some(p) = dir.parent() {
             let _ = fs::create_dir_all(p);
@@ -616,8 +632,10 @@ impl InstanceLock {
             }
             if let Ok(other_pid) = lp.parse::<u32>() {
                 if pid_alive(other_pid) {
-                    let cmd = read_proc_cmdline(other_pid).unwrap_or_default();
-                    if cmd.contains("cvchg") {
+                    let is_run = read_proc_argv(other_pid)
+                        .and_then(|argv| classify_module_argv(mod_dir, &argv))
+                        == Some("run");
+                    if is_run {
                         log_line(&format!("ALREADY_RUNNING pid={}, exit", other_pid));
                         return None;
                     }
@@ -841,6 +859,7 @@ impl Controller {
     }
 
     fn compress_old_csvs(&self) {
+        let gzip_cmd = find_cmd("gzip");
         if let Ok(entries) = fs::read_dir(&self.env.log_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -849,7 +868,7 @@ impl Controller {
                 }
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 if name.starts_with("cvchg-run-") && name.ends_with(".csv") {
-                    let _ = Command::new("gzip").arg("-9").arg(&p).status();
+                    let _ = Command::new(&gzip_cmd).arg("-9").arg(&p).status();
                 }
             }
         }
@@ -1006,8 +1025,14 @@ impl Controller {
             Some(b) => b,
             None => return false,
         };
-        if b.vbat_mv <= 0
-            || !(-200..=800).contains(&b.batt_temp)
+        if !is_valid_cell_vbat_mv(b.vbat_mv) {
+            log_line(&format!(
+                "ABNORMAL_VBAT vbat_mv={} (expected single-cell 2500..5200mV)",
+                b.vbat_mv
+            ));
+            return false;
+        }
+        if !(-200..=800).contains(&b.batt_temp)
             || !(0..=100).contains(&b.ui_soc)
             || (b.wired_online != 0 && b.wired_online != 1)
         {
@@ -1967,7 +1992,14 @@ impl Controller {
             }
 
             self.update_cap();
-            self.eff = compute_eff_thresholds(&self.cfg, self.batt.charge_type);
+            let ladder_available = cvchg_loaded(&self.env)
+                && self.cfg.ladder_hook_enable == 1
+                && !self.ladder_dead;
+            self.eff = compute_eff_thresholds_with_ladder(
+                &self.cfg,
+                self.batt.charge_type,
+                ladder_available,
+            );
 
             if self.write_fail {
                 let usb_on = read_trimmed(&self.env.usb_online_file).unwrap_or_default();
@@ -2911,14 +2943,34 @@ impl Controller {
     }
 }
 
+impl Drop for Controller {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
 pub fn run_controller(env: SysEnv) -> i32 {
     install_signal_handlers();
-    let _lock = match InstanceLock::acquire(env.cvchg_lock_dir()) {
+    let md = env.mod_dir.to_string_lossy().into_owned();
+    let _lock = match InstanceLock::acquire(env.cvchg_lock_dir(), &md) {
         Some(l) => l,
         None => return 42,
     };
     let mut ctl = Controller::new(env);
-    let rc = ctl.run_loop();
+    let rc = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ctl.run_loop())) {
+        Ok(code) => code,
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic".to_string()
+            };
+            log_line(&format!("CONTROLLER_PANIC: {} -> emergency cleanup", msg));
+            1
+        }
+    };
     ctl.cleanup();
     rc
 }

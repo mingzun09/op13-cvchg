@@ -13,9 +13,9 @@ use std::time::Duration;
 use crate::config::{conf_update_keys, conf_write_default, Config};
 use crate::power::cap_for_proto;
 use crate::sys::{
-    clear_all_forces, clear_kernel_hooks, cvchg_loaded, find_module_pids, find_shell_back_tz,
-    format_compact_ts, format_ymd_hms, get_device_model, ht_hold_clear, ht_hold_is_active,
-    kill_module_procs, parse_i64_strict, parse_kernel_bool, parse_u64_strict,
+    clear_all_forces, clear_kernel_hooks, cvchg_loaded, find_cmd, find_module_pids,
+    find_shell_back_tz, format_compact_ts, format_ymd_hms, get_device_model, ht_hold_clear,
+    ht_hold_is_active, kill_module_procs, parse_i64_strict, parse_kernel_bool, parse_u64_strict,
     plc_bypass_status, plc_force_buck_active, read_battery_log, read_full, read_num_val,
     read_trimmed, shell_temp_inject_active, shell_temp_inject_clear, sync_plc_force_buck,
     sync_protocol_disables, write_atomic, write_raw_line, DirLock, SysEnv, MODULE_VERSION,
@@ -70,7 +70,11 @@ fn list_csv_files_sorted(log_dir: &Path, plain_only: bool) -> Vec<(String, PathB
 fn read_csv_text(path: &Path) -> Option<String> {
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     if name.ends_with(".gz") {
-        let out = Command::new("gzip").arg("-dc").arg(path).output().ok()?;
+        let out = Command::new(find_cmd("gzip"))
+            .arg("-dc")
+            .arg(path)
+            .output()
+            .ok()?;
         if !out.status.success() {
             return None;
         }
@@ -204,6 +208,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     }
 
     let batt_opt = read_battery_log(env);
+    let batt_log_ok = u8::from(batt_opt.is_some());
     let (
         vbat_mv,
         ibat_raw,
@@ -473,6 +478,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     out.push_str("RESULT=ok\n");
     out.push_str(&format!("MOD_VERSION={}\n", mod_ver));
     out.push_str(&format!("DEVICE_MODEL={}\n", device_model));
+    out.push_str(&format!("BATT_LOG_OK={}\n", batt_log_ok));
     out.push_str(&format!("MOD_DISABLED={}\n", mod_dis));
     out.push_str(&format!("SVC_PID={}\n", pids.svc_pid));
     out.push_str(&format!("ZW_PID={}\n", pids.ctl_pid));
@@ -798,7 +804,7 @@ pub fn cmd_clear_forces(env: &SysEnv) -> (i32, String) {
     (0, "RESULT=ok\nCODE=ok\n".to_string())
 }
 
-pub fn cmd_restart_service(env: &SysEnv) -> String {
+pub fn cmd_restart_service(env: &SysEnv) -> (i32, String) {
     kill_module_procs(env, true);
     clear_all_forces(env, false);
     let _ = sync_plc_force_buck(env, false);
@@ -806,25 +812,34 @@ pub fn cmd_restart_service(env: &SysEnv) -> String {
     shell_temp_inject_clear(env);
     let _ = fs::remove_file(env.thermal_file());
     let _ = fs::remove_file(env.state_file());
+    let _ = fs::remove_dir_all(env.service_lock_dir());
 
-    let svc_sh = env.mod_dir.join("service.sh");
-    let spawned = Command::new("setsid")
-        .arg("sh")
-        .arg(&svc_sh)
+    let self_exe = std::env::current_exe().unwrap_or_else(|_| env.mod_dir.join("bin/cvchg"));
+    let spawn_ok = Command::new(&self_exe)
+        .arg("service-daemon")
+        .env("MODDIR", &env.mod_dir)
+        .env("LOG_DIR", &env.log_dir)
+        .env("CONF", &env.conf_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
-    if spawned.is_err() {
-        let _ = Command::new("sh")
-            .arg(&svc_sh)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if !spawn_ok {
+        return (1, err_out("service_start_failed", Some("spawn")));
     }
-    thread::sleep(Duration::from_secs(1));
-    "RESULT=ok\nCODE=ok\n".to_string()
+
+    for _ in 0..10 {
+        let pids = find_module_pids(env);
+        if pids.svc_pid != 0 {
+            return (0, format!("RESULT=ok\nCODE=ok\nSVC_PID={}\n", pids.svc_pid));
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    (1, err_out("service_start_failed", Some("no_svc_pid")))
 }
 
 pub fn cmd_set_hook(env: &SysEnv, param: &str, val: &str) -> (i32, String) {
@@ -1330,7 +1345,7 @@ pub fn dispatch_webui(env: &SysEnv, args: &[String]) -> (i32, String) {
         "reset_conf" => cmd_reset_conf(env),
         "stop_and_clear" => (0, cmd_stop_and_clear(env)),
         "clear_forces" => cmd_clear_forces(env),
-        "restart_service" => (0, cmd_restart_service(env)),
+        "restart_service" => cmd_restart_service(env),
         "set_hook" => cmd_set_hook(
             env,
             rest.first().map(|s| s.as_str()).unwrap_or(""),

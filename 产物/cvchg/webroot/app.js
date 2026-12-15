@@ -177,6 +177,7 @@
         }
       }
     } catch (e) { dir = ""; }
+    dir = String(dir || "").replace(/\/+$/, "");
     return isSafeDir(dir) ? dir : DEFAULT_MODULE_DIR;
   }
 
@@ -210,27 +211,33 @@
         else finish(a, b, c);
       };
 
-      try {
-        var ret = window.ksu.exec(cmd, name);
+      function handlePromiseOrValue(ret) {
         if (ret && typeof ret.then === "function") {
           ret.then(function (r) {
             if (r && typeof r === "object") finish(r.errno, r.stdout, r.stderr);
-            else finish(0, r, "");
+            else finish(0, r == null ? "" : String(r), "");
           })["catch"](function (e) { finish(-1, "", String(e)); });
+          return true;
         }
-      } catch (e) {
+        return false;
+      }
+
+      try {
+        var r3 = window.ksu.exec(cmd, "{}", name);
+        handlePromiseOrValue(r3);
+      } catch (e3) {
         try {
-          var out = window.ksu.exec(cmd);
-          if (out && typeof out.then === "function") {
-            out.then(function (r) {
-              if (r && typeof r === "object") finish(r.errno, r.stdout, r.stderr);
-              else finish(0, r, "");
-            })["catch"](function (e2) { finish(-1, "", String(e2)); });
-          } else {
-            finish(0, String(out == null ? "" : out), "");
-          }
+          var r2 = window.ksu.exec(cmd, name);
+          handlePromiseOrValue(r2);
         } catch (e2) {
-          finish(-1, "", String((e2 && e2.message) || e2));
+          try {
+            var r1 = window.ksu.exec(cmd);
+            if (!handlePromiseOrValue(r1)) {
+              finish(0, String(r1 == null ? "" : r1), "");
+            }
+          } catch (e1) {
+            finish(-1, "", String((e1 && e1.message) || e1));
+          }
         }
       }
     });
@@ -580,7 +587,8 @@
       d.CFG_THERMAL_TARGET || "",
       d.CFG_ENGAGE_MAX_TEMP || "",
       d.CFG_ENGAGE_RESUME_TEMP || "",
-      d.CFG_FAILSAFE_RECOVER_MV || ""
+      d.CFG_FAILSAFE_RECOVER_MV || "",
+      d._READ_ERR || ""
     ].join("|");
     if (key === lastNoticeKey) return;
     lastNoticeKey = key;
@@ -589,6 +597,10 @@
     host.textContent = "";
     if (!hasK) {
       addNotice("warn", t("notice.noKsu"));
+      return;
+    }
+    if (d._READ_ERR) {
+      addNotice("danger", t("notice.readFailDetail", { detail: d._READ_ERR }));
       return;
     }
     if (d.MOD_DISABLED === "1") {
@@ -1020,7 +1032,11 @@
       } else {
         $("phasePill").className = "status-pill offline";
         $("phaseText").textContent = hasKsu() ? t("phase.readFail") : t("phase.preview");
-        renderNotices({});
+        var errInfo = [];
+        if (res && res.code !== 0) errInfo.push("code=" + res.code);
+        var rawErr = String((res && res.err) || (kv && (kv.ERR || kv.CODE)) || "").trim();
+        if (rawErr) errInfo.push(rawErr.slice(0, 120));
+        renderNotices({ _READ_ERR: errInfo.join(" ") || "exec_failed" });
       }
     } finally {
       if (myStatusGen === statusGen) polling = false;

@@ -360,6 +360,7 @@
       "state.standby": "待机",
 
       "notice.noKsu": "当前处于浏览器预览或非 KernelSU 环境，无法执行 root 读取与控制操作。",
+      "notice.readFailDetail": "状态读取失败（{detail}）。请检查模块目录权限及 bin/cvchg 可执行状态。",
       "notice.modDisabled": "模块在 KernelSU 中处于禁用状态。",
       "notice.koMissing": "内核辅助模块 cvchg.ko 未加载（用户态恒压与温控仍正常工作；编译适配 Linux 6.12 的 cvchg.ko 后可启用 WARM 50°C/满充票/阶梯/PDO 钩子）。",
       "notice.fullHookOff": "满充票拦截未开启（FULL_HOOK_ENABLE=0），PPS/UFCS 可能在满充电压附近误判满充而掉回 5V。",
@@ -383,6 +384,7 @@
       "err.mkdir_failed": "创建 Download 导出目录失败",
       "err.copy_failed": "导出复制失败",
       "err.no_ksu": "未检测到 KernelSU WebUI 环境",
+      "err.service_start_failed": "守护进程重启失败，未能检测到存活的后台服务 PID（请查看 logs/cvchg.log）",
       "err.unknown_key": "未知配置键名",
       "err.invalid_arg": "命令参数无效",
       "err.unknown_cmd": "未知后端命令",
@@ -829,6 +831,7 @@
       "state.standby": "待機",
 
       "notice.noKsu": "目前處於瀏覽器預覽或非 KernelSU 環境，無法執行 root 讀取與控制。",
+      "notice.readFailDetail": "狀態讀取失敗（{detail}）。請檢查模組目錄權限及 bin/cvchg 可執行狀態。",
       "notice.modDisabled": "模組在 KernelSU 中處於停用狀態。",
       "notice.koMissing": "核心輔助模組 cvchg.ko 未載入（使用者態恆壓與溫控仍正常運作；編譯適配 Linux 6.12 的 cvchg.ko 後可啟用全部核心掛鉤）。",
       "notice.fullHookOff": "滿充票攔截未開啟（FULL_HOOK_ENABLE=0），PPS/UFCS 可能在滿充電壓附近誤判滿充而掉回 5V。",
@@ -852,6 +855,7 @@
       "err.mkdir_failed": "建立 Download 匯出目錄失敗",
       "err.copy_failed": "匯出複製失敗",
       "err.no_ksu": "未偵測到 KernelSU WebUI 環境",
+      "err.service_start_failed": "守護程序重啟失敗，未能偵測到存活的背景服務 PID（請查看 logs/cvchg.log）",
       "err.unknown_key": "未知設定鍵名",
       "err.invalid_arg": "指令參數無效",
       "err.unknown_cmd": "未知後端指令",
@@ -1298,6 +1302,7 @@
       "state.standby": "Standby",
 
       "notice.noKsu": "Running in browser preview or non-KernelSU environment; root controls are disabled.",
+      "notice.readFailDetail": "Failed to read daemon status ({detail}). Check module permissions and bin/cvchg.",
       "notice.modDisabled": "Module is currently disabled in KernelSU.",
       "notice.koMissing": "Kernel helper cvchg.ko is not loaded (userspace CV & thermal control still work; compile Linux 6.12 cvchg.ko to enable kernel hooks).",
       "notice.fullHookOff": "Full-vote suppression is off (FULL_HOOK_ENABLE=0); PPS/UFCS may exit to 5V early near full voltage.",
@@ -1321,6 +1326,7 @@
       "err.mkdir_failed": "Failed to create Download export directory",
       "err.copy_failed": "Failed to export file",
       "err.no_ksu": "KernelSU WebUI bridge not detected",
+      "err.service_start_failed": "Failed to restart daemon (no active service PID detected; check logs/cvchg.log)",
       "err.unknown_key": "Unknown config key",
       "err.invalid_arg": "Invalid command argument",
       "err.unknown_cmd": "Unknown backend command",
@@ -1767,6 +1773,7 @@
       "state.standby": "待機",
 
       "notice.noKsu": "ブラウザプレビューまたは非 KernelSU 環境のため、root 制御は無効です。",
+      "notice.readFailDetail": "ステータス取得に失敗しました（{detail}）。モジュール権限と bin/cvchg を確認してください。",
       "notice.modDisabled": "KernelSU でモジュールが無効化されています。",
       "notice.koMissing": "カーネル補助モジュール cvchg.ko は未読込です（ユーザー空間の定電圧・温度制御は動作します。Linux 6.12 用 cvchg.ko を導入すると全フックが有効になります）。",
       "notice.fullHookOff": "満充電票ブロックがオフ（FULL_HOOK_ENABLE=0）のため、満充電付近で 5V に落ちる場合があります。",
@@ -1790,6 +1797,7 @@
       "err.mkdir_failed": "Download 出力フォルダの作成に失敗しました",
       "err.copy_failed": "エクスポートに失敗しました",
       "err.no_ksu": "KernelSU WebUI 環境が検出されません",
+      "err.service_start_failed": "デーモン再起動に失敗しました（サービス PID を検出できません。logs/cvchg.log を確認してください）",
       "err.unknown_key": "不明な設定キーです",
       "err.invalid_arg": "コマンド引数が不正です",
       "err.unknown_cmd": "不明なバックエンドコマンドです",

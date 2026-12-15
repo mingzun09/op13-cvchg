@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // System, procfs, sysfs, votable, battery_log, PLC, shell_back & process helpers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -51,14 +51,51 @@ pub struct SysEnv {
     pub dry_run: bool,
 }
 
+pub fn normalize_dir(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() {
+        if s.starts_with('/') {
+            PathBuf::from("/")
+        } else {
+            p
+        }
+    } else if trimmed.len() != s.len() {
+        PathBuf::from(trimmed)
+    } else {
+        p
+    }
+}
+
+pub fn find_cmd(name: &str) -> PathBuf {
+    if name.contains('/') {
+        return PathBuf::from(name);
+    }
+    for dir in &[
+        "/system/bin",
+        "/vendor/bin",
+        "/data/adb/ksu/bin",
+        "/data/adb/magisk",
+        "/sbin",
+    ] {
+        let cand = Path::new(dir).join(name);
+        if cand.exists() {
+            return cand;
+        }
+    }
+    PathBuf::from(name)
+}
+
 impl SysEnv {
     pub fn from_env() -> Self {
-        let mod_dir = std::env::var("MODDIR")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .or_else(Self::detect_mod_dir)
-            .unwrap_or_else(|| PathBuf::from("/data/adb/modules/cvchg"));
+        let mod_dir = normalize_dir(
+            std::env::var("MODDIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .or_else(Self::detect_mod_dir)
+                .unwrap_or_else(|| PathBuf::from("/data/adb/modules/cvchg")),
+        );
 
         let conf_path = std::env::var("CONF")
             .ok()
@@ -388,20 +425,127 @@ pub fn write_raw_line(path: &Path, val: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+pub fn read_proc_state_and_ppid(pid: u32) -> Option<(char, u32)> {
+    let stat = read_trimmed(&Path::new("/proc").join(pid.to_string()).join("stat"))?;
+    let rp = stat.rfind(')')?;
+    let after = &stat[rp + 1..];
+    let mut parts = after.split_whitespace();
+    let st = parts.next()?.chars().next()?;
+    let ppid = parts.next().and_then(|s| s.parse::<u32>().ok())?;
+    Some((st, ppid))
+}
+
 pub fn pid_alive(pid: u32) -> bool {
     if pid <= 1 {
         return false;
     }
-    Path::new(&format!("/proc/{}", pid)).exists()
+    if !Path::new(&format!("/proc/{}", pid)).exists() {
+        return false;
+    }
+    match read_proc_state_and_ppid(pid) {
+        Some((st, _)) => st != 'Z' && st != 'X',
+        None => false,
+    }
 }
 
-pub fn read_proc_cmdline(pid: u32) -> Option<String> {
+pub fn read_proc_argv(pid: u32) -> Option<Vec<String>> {
     let bytes = fs::read(format!("/proc/{}/cmdline", pid)).ok()?;
-    let s: String = bytes
-        .into_iter()
-        .map(|b| if b == 0 { ' ' } else { b as char })
+    let argv: Vec<String> = bytes
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect();
-    Some(s.trim().to_string())
+    if argv.is_empty() {
+        None
+    } else {
+        Some(argv)
+    }
+}
+
+#[allow(dead_code)]
+pub fn read_proc_cmdline(pid: u32) -> Option<String> {
+    let argv = read_proc_argv(pid)?;
+    Some(argv.join(" "))
+}
+
+pub fn classify_module_argv(mod_dir: &str, argv: &[String]) -> Option<&'static str> {
+    if argv.is_empty() {
+        return None;
+    }
+    let md = mod_dir.trim_end_matches('/');
+    let bin_exact = if md.is_empty() {
+        "/bin/cvchg".to_string()
+    } else {
+        format!("{}/bin/cvchg", md)
+    };
+    let arg0 = argv[0].trim();
+    if arg0 == bin_exact || arg0.ends_with("/cvchg/bin/cvchg") {
+        return match argv.get(1).map(|s| s.trim()) {
+            Some("service") => Some("service"),
+            Some("run") => Some("run"),
+            Some("wait") => Some("wait"),
+            _ => None,
+        };
+    }
+
+    // Legacy / wrapper script fallback (skip `sh -c ...` command-string probes).
+    if argv.get(1).map(|s| s.trim()) == Some("-c") {
+        return None;
+    }
+    let svc_exact = if md.is_empty() {
+        "/service.sh".to_string()
+    } else {
+        format!("{}/service.sh", md)
+    };
+    let legacy_ctl = if md.is_empty() {
+        "/bin/cvchg.sh".to_string()
+    } else {
+        format!("{}/bin/cvchg.sh", md)
+    };
+    let legacy_cw = if md.is_empty() {
+        "/bin/charger_wait".to_string()
+    } else {
+        format!("{}/bin/charger_wait", md)
+    };
+
+    if arg0 == legacy_cw || arg0 == "charger_wait" || arg0.ends_with("/cvchg/bin/charger_wait") {
+        return Some("wait");
+    }
+    for a in argv {
+        let s = a.trim();
+        if s == svc_exact || s.ends_with("/cvchg/service.sh") {
+            return Some("service");
+        }
+        if s == legacy_ctl || s.ends_with("/cvchg/bin/cvchg.sh") {
+            return Some("run");
+        }
+        if s == legacy_cw || s.ends_with("/cvchg/bin/charger_wait") {
+            return Some("wait");
+        }
+    }
+    None
+}
+
+pub fn is_valid_cell_vbat_mv(vbat_mv: i64) -> bool {
+    (2500..=5200).contains(&vbat_mv)
+}
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+#[cfg(target_os = "linux")]
+pub fn send_signal(pid: u32, sig: i32) -> bool {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return false;
+    }
+    unsafe { kill(pid as i32, sig) == 0 }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn send_signal(_pid: u32, _sig: i32) -> bool {
+    false
 }
 
 /// Acquire a directory-based lock with stale-PID reclaim.
@@ -874,7 +1018,7 @@ pub fn get_device_model() -> String {
             return m.trim().to_string();
         }
     }
-    if let Ok(out) = Command::new("getprop").arg("ro.product.model").output() {
+    if let Ok(out) = Command::new(find_cmd("getprop")).arg("ro.product.model").output() {
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if !s.is_empty() {
             return s;
@@ -888,11 +1032,6 @@ pub fn find_module_pids(env: &SysEnv) -> ModulePids {
     let md = env.mod_dir.to_string_lossy();
     let my_pid = std::process::id();
 
-    let svc_pat1 = format!("{}/service.sh", md);
-    let bin_pat = format!("{}/bin/cvchg", md);
-    let legacy_ctl = format!("{}/bin/cvchg.sh", md);
-    let legacy_cw = format!("{}/bin/charger_wait", md);
-
     let entries = match fs::read_dir("/proc") {
         Ok(e) => e,
         Err(_) => return res,
@@ -904,78 +1043,45 @@ pub fn find_module_pids(env: &SysEnv) -> ModulePids {
     pids.sort_unstable();
 
     for pid in pids {
-        if pid == my_pid {
+        if pid == my_pid || !pid_alive(pid) {
             continue;
         }
-        let cmd = match read_proc_cmdline(pid) {
-            Some(c) if !c.is_empty() => c,
-            _ => continue,
+        let argv = match read_proc_argv(pid) {
+            Some(a) => a,
+            None => continue,
         };
-        if res.svc_pid == 0
-            && (cmd.contains(&svc_pat1)
-                || (cmd.contains(&bin_pat) && cmd.split_whitespace().any(|w| w == "service")))
-        {
-            res.svc_pid = pid;
-            continue;
-        }
-        if res.ctl_pid == 0
-            && (cmd.contains(&legacy_ctl)
-                || (cmd.contains(&bin_pat) && cmd.split_whitespace().any(|w| w == "run")))
-        {
-            res.ctl_pid = pid;
-            continue;
-        }
-        if res.wait_pid == 0
-            && (cmd.contains(&legacy_cw)
-                || cmd == "charger_wait"
-                || (cmd.contains(&bin_pat) && cmd.split_whitespace().any(|w| w == "wait")))
-        {
-            res.wait_pid = pid;
+        match classify_module_argv(&md, &argv) {
+            Some("service") if res.svc_pid == 0 => res.svc_pid = pid,
+            Some("run") if res.ctl_pid == 0 => res.ctl_pid = pid,
+            Some("wait") if res.wait_pid == 0 => res.wait_pid = pid,
+            _ => {}
         }
     }
     res
 }
 
-/// Check if another instance of the service (not self and not our descendant) is alive.
-pub fn other_service_running(env: &SysEnv) -> bool {
-    let md = env.mod_dir.to_string_lossy();
-    let my_pid = std::process::id();
-    let svc_pat = format!("{}/service.sh", md);
-    let bin_pat = format!("{}/bin/cvchg", md);
-
-    let mut ppid_map: HashMap<u32, u32> = HashMap::new();
-    let mut candidates: Vec<u32> = Vec::new();
-
-    if let Ok(entries) = fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            let pid = match entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) {
-                Some(p) => p,
-                None => continue,
-            };
-            if let Some(stat) = read_trimmed(&entry.path().join("stat")) {
-                if let Some(rp) = stat.rfind(')') {
-                    let after = &stat[rp + 1..];
-                    let mut parts = after.split_whitespace();
-                    let _state = parts.next();
-                    if let Some(pp) = parts.next().and_then(|s| s.parse::<u32>().ok()) {
-                        ppid_map.insert(pid, pp);
-                    }
-                }
-            }
-            if pid == my_pid {
-                continue;
-            }
-            if let Some(cmd) = read_proc_cmdline(pid) {
-                if cmd.contains(&svc_pat)
-                    || (cmd.contains(&bin_pat) && cmd.split_whitespace().any(|w| w == "service"))
-                {
-                    candidates.push(pid);
-                }
-            }
+pub fn has_other_service_in_tree(
+    my_pid: u32,
+    candidates: &[u32],
+    ppid_map: &HashMap<u32, u32>,
+) -> bool {
+    let mut ancestors: HashSet<u32> = HashSet::new();
+    let mut cur_anc = my_pid;
+    for _ in 0..16 {
+        ancestors.insert(cur_anc);
+        if cur_anc <= 1 {
+            break;
+        }
+        match ppid_map.get(&cur_anc) {
+            Some(&p) if p > 0 && p != cur_anc => cur_anc = p,
+            _ => break,
         }
     }
 
-    for cand in candidates {
+    for &cand in candidates {
+        if ancestors.contains(&cand) {
+            continue;
+        }
         let mut cur = cand;
         let mut is_desc = false;
         for _ in 0..16 {
@@ -987,65 +1093,114 @@ pub fn other_service_running(env: &SysEnv) -> bool {
                 break;
             }
             match ppid_map.get(&cur) {
-                Some(&p) => cur = p,
-                None => break,
+                Some(&p) if p > 0 && p != cur => cur = p,
+                _ => break,
             }
         }
-        if !is_desc && pid_alive(cand) {
+        if !is_desc {
             return true;
         }
     }
     false
 }
 
-pub fn kill_module_procs(env: &SysEnv, include_service: bool) {
+/// Check if another live instance of the service (excluding self, ancestors, and descendants) exists.
+pub fn other_service_running(env: &SysEnv) -> bool {
     let md = env.mod_dir.to_string_lossy();
     let my_pid = std::process::id();
-    let svc_pat = format!("{}/service.sh", md);
-    let bin_pat = format!("{}/bin/cvchg", md);
-    let legacy_ctl = format!("{}/bin/cvchg.sh", md);
-    let legacy_cw = format!("{}/bin/charger_wait", md);
 
-    for &sig in &["-TERM", "-KILL"] {
-        let mut targets: Vec<u32> = Vec::new();
-        if let Ok(entries) = fs::read_dir("/proc") {
-            for entry in entries.flatten() {
-                let pid = match entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) {
-                    Some(p) if p != my_pid && p > 1 => p,
-                    _ => continue,
-                };
-                let cmd = match read_proc_cmdline(pid) {
-                    Some(c) => c,
-                    None => continue,
-                };
-                let is_child = cmd.contains(&legacy_ctl)
-                    || cmd.contains(&legacy_cw)
-                    || cmd == "charger_wait"
-                    || (cmd.contains(&bin_pat)
-                        && cmd.split_whitespace().any(|w| w == "run" || w == "wait"));
-                let is_svc = cmd.contains(&svc_pat)
-                    || (cmd.contains(&bin_pat) && cmd.split_whitespace().any(|w| w == "service"));
-                if is_child || (include_service && is_svc) {
-                    targets.push(pid);
+    let mut ppid_map: HashMap<u32, u32> = HashMap::new();
+    let mut candidates: Vec<u32> = Vec::new();
+
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let pid = match entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) {
+                Some(p) => p,
+                None => continue,
+            };
+            let Some((st, pp)) = read_proc_state_and_ppid(pid) else {
+                continue;
+            };
+            ppid_map.insert(pid, pp);
+            if pid == my_pid || st == 'Z' || st == 'X' {
+                continue;
+            }
+            if let Some(argv) = read_proc_argv(pid) {
+                if classify_module_argv(&md, &argv) == Some("service") {
+                    candidates.push(pid);
                 }
             }
         }
+    }
+
+    has_other_service_in_tree(my_pid, &candidates, &ppid_map)
+}
+
+pub fn kill_module_procs(env: &SysEnv, include_service: bool) {
+    let md = env.mod_dir.to_string_lossy();
+    let my_pid = std::process::id();
+
+    for &sig in &[15i32, 9i32] {
+        let mut ppid_map: HashMap<u32, u32> = HashMap::new();
+        let mut raw_pids: Vec<(u32, &'static str)> = Vec::new();
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let pid = match entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) {
+                    Some(p) if p > 1 => p,
+                    _ => continue,
+                };
+                if let Some((st, pp)) = read_proc_state_and_ppid(pid) {
+                    ppid_map.insert(pid, pp);
+                    if pid == my_pid || st == 'Z' || st == 'X' {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+                if let Some(argv) = read_proc_argv(pid) {
+                    if let Some(role) = classify_module_argv(&md, &argv) {
+                        if role == "run" || role == "wait" || (include_service && role == "service")
+                        {
+                            raw_pids.push((pid, role));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut ancestors: HashSet<u32> = HashSet::new();
+        let mut cur = my_pid;
+        for _ in 0..16 {
+            ancestors.insert(cur);
+            if cur <= 1 {
+                break;
+            }
+            match ppid_map.get(&cur) {
+                Some(&p) if p > 0 && p != cur => cur = p,
+                _ => break,
+            }
+        }
+
+        let targets: Vec<u32> = raw_pids
+            .into_iter()
+            .filter(|(p, _)| !ancestors.contains(p))
+            .map(|(p, _)| p)
+            .collect();
         if targets.is_empty() {
             return;
         }
-        let mut cmd = Command::new("kill");
-        cmd.arg(sig);
-        for p in &targets {
-            cmd.arg(p.to_string());
+        for p in targets {
+            let _ = send_signal(p, sig);
         }
-        let _ = cmd.status();
-        if sig == "-KILL" {
+        if sig == 9 {
             break;
         }
         for _ in 0..15 {
             let pids = find_module_pids(env);
             let done = if include_service {
-                pids.svc_pid == 0 && pids.ctl_pid == 0 && pids.wait_pid == 0
+                (pids.svc_pid == 0 || ancestors.contains(&pids.svc_pid))
+                    && pids.ctl_pid == 0
+                    && pids.wait_pid == 0
             } else {
                 pids.ctl_pid == 0 && pids.wait_pid == 0
             };

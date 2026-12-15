@@ -13,10 +13,12 @@ use crate::sys::read_trimmed;
 
 const AF_NETLINK: i32 = 16;
 const SOCK_DGRAM: i32 = 2;
+const SOCK_CLOEXEC: i32 = 0x80000;
 const NETLINK_KOBJECT_UEVENT: i32 = 15;
 const NL_GROUP_KERNEL: u32 = 1;
 const SOL_SOCKET: i32 = 1;
 const SO_RCVBUF: i32 = 8;
+const SO_RCVBUFFORCE: i32 = 33;
 const CW_RCVBUF_SZ: i32 = 256 * 1024;
 const CW_MAX_ERRS: usize = 64;
 const EINTR: i32 = 4;
@@ -50,12 +52,11 @@ extern "C" {
         addrlen: *mut u32,
     ) -> isize;
     fn close(fd: i32) -> i32;
-    fn __errno_location() -> *mut i32;
 }
 
 #[cfg(target_os = "linux")]
 fn last_errno() -> i32 {
-    unsafe { *__errno_location() }
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
 /// Returns Some(true) for "1", Some(false) for "0", None if unreadable or invalid.
@@ -82,9 +83,13 @@ pub fn uevent_is_power_supply(buf: &[u8]) -> bool {
 /// Block with 0% CPU until `online_path` equals `target_online` (normally true = plugged).
 #[cfg(target_os = "linux")]
 pub fn wait_for_charger(online_path: &Path, target_online: bool) -> i32 {
-    let fd = unsafe { socket(AF_NETLINK, SOCK_DGRAM, NETLINK_KOBJECT_UEVENT) };
+    let mut fd = unsafe { socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT) };
     if fd < 0 {
-        eprintln!("cvchg wait: socket(AF_NETLINK) failed");
+        fd = unsafe { socket(AF_NETLINK, SOCK_DGRAM, NETLINK_KOBJECT_UEVENT) };
+    }
+    if fd < 0 {
+        let err = last_errno();
+        eprintln!("cvchg wait: socket(AF_NETLINK) failed (errno={})", err);
         return 2;
     }
 
@@ -100,13 +105,22 @@ pub fn wait_for_charger(online_path: &Path, target_online: bool) -> i32 {
 
     let rcvbuf: i32 = CW_RCVBUF_SZ;
     unsafe {
-        setsockopt(
+        if setsockopt(
             fd,
             SOL_SOCKET,
-            SO_RCVBUF,
+            SO_RCVBUFFORCE,
             (&rcvbuf as *const i32).cast(),
             core::mem::size_of::<i32>() as u32,
-        );
+        ) < 0
+        {
+            let _ = setsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_RCVBUF,
+                (&rcvbuf as *const i32).cast(),
+                core::mem::size_of::<i32>() as u32,
+            );
+        }
     }
 
     let sa = SockAddrNl {
@@ -116,7 +130,8 @@ pub fn wait_for_charger(online_path: &Path, target_online: bool) -> i32 {
         nl_groups: NL_GROUP_KERNEL,
     };
     if unsafe { bind(fd, &sa, core::mem::size_of::<SockAddrNl>() as u32) } < 0 {
-        eprintln!("cvchg wait: bind(netlink, group=1) failed");
+        let err = last_errno();
+        eprintln!("cvchg wait: bind(netlink, group=1) failed (errno={})", err);
         return 3;
     }
 

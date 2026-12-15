@@ -5,20 +5,73 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use crate::config::Config;
 use crate::netlink::wait_for_charger;
 use crate::sys::{
-    clear_all_forces, clear_kernel_hooks, cvchg_loaded, find_module_pids, format_ymd_hms,
-    ht_hold_clear, ht_hold_exists, ht_hold_is_active, ht_hold_set, kill_module_procs,
-    other_service_running, pid_alive, read_battery_log, read_proc_cmdline, read_trimmed,
-    shell_temp_inject_clear, sync_plc_force_buck, sync_protocol_disables, SysEnv,
+    classify_module_argv, clear_all_forces, clear_kernel_hooks, cvchg_loaded, find_cmd,
+    find_module_pids, format_ymd_hms, ht_hold_clear, ht_hold_exists, ht_hold_is_active, ht_hold_set,
+    kill_module_procs, other_service_running, pid_alive, read_battery_log, read_proc_argv,
+    read_trimmed, shell_temp_inject_clear, sync_plc_force_buck, sync_protocol_disables, SysEnv,
 };
 
 const KEEP_LOG: usize = 2;
 const LOG_MAX_BYTES: u64 = 524_288;
+
+static SVC_STOP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+const SIG_IGN: usize = 1;
+#[cfg(target_os = "linux")]
+const SIGHUP: i32 = 1;
+#[cfg(target_os = "linux")]
+const SIGINT: i32 = 2;
+#[cfg(target_os = "linux")]
+const SIGPIPE: i32 = 13;
+#[cfg(target_os = "linux")]
+const SIGTERM: i32 = 15;
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn signal(sig: i32, handler: usize) -> usize;
+    fn setsid() -> i32;
+}
+
+#[cfg(target_os = "linux")]
+extern "C" fn handle_svc_signal(_sig: i32) {
+    SVC_STOP.store(true, Ordering::SeqCst);
+}
+
+#[cfg(target_os = "linux")]
+fn init_service_process(create_new_session: bool) {
+    SVC_STOP.store(false, Ordering::SeqCst);
+    unsafe {
+        if create_new_session {
+            let _ = setsid();
+        }
+        signal(SIGHUP, SIG_IGN);
+        signal(SIGPIPE, SIG_IGN);
+        signal(SIGINT, handle_svc_signal as *const () as usize);
+        signal(SIGTERM, handle_svc_signal as *const () as usize);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn init_service_process(_create_new_session: bool) {
+    SVC_STOP.store(false, Ordering::SeqCst);
+}
+
+fn sleep_stop_aware(ms: u64) {
+    let mut rem = ms;
+    while rem > 0 && !SVC_STOP.load(Ordering::Relaxed) {
+        let step = rem.min(200);
+        thread::sleep(Duration::from_millis(step));
+        rem -= step;
+    }
+}
 
 fn append_log(log_path: &Path, msg: &str) {
     if let Some(p) = log_path.parent() {
@@ -71,13 +124,18 @@ fn controller_running(env: &SysEnv) -> bool {
     if pids.ctl_pid != 0 && pid_alive(pids.ctl_pid) {
         return true;
     }
+    let md = env.mod_dir.to_string_lossy();
     let pid_file = env.cvchg_lock_dir().join("pid");
     if let Some(s) = read_trimmed(&pid_file) {
         if let Ok(p) = s.parse::<u32>() {
             if pid_alive(p) {
-                let cmd = read_proc_cmdline(p).unwrap_or_default();
-                if cmd.is_empty() || cmd.contains("cvchg") {
-                    return true;
+                match read_proc_argv(p) {
+                    Some(argv) => {
+                        if classify_module_argv(&md, &argv) == Some("run") {
+                            return true;
+                        }
+                    }
+                    None => return true,
                 }
             }
         }
@@ -138,9 +196,14 @@ impl ServiceLock {
             }
             if let Ok(p) = opid.parse::<u32>() {
                 if pid_alive(p) {
-                    let cmd = read_proc_cmdline(p).unwrap_or_default();
-                    if cmd.is_empty() || cmd.contains("service") {
-                        return None;
+                    let md = env.mod_dir.to_string_lossy();
+                    match read_proc_argv(p) {
+                        Some(argv) => {
+                            if classify_module_argv(&md, &argv) == Some("service") {
+                                return None;
+                            }
+                        }
+                        None => return None,
                     }
                 }
             }
@@ -213,9 +276,40 @@ fn service_sync_lifecycle(env: &SysEnv, log_path: &Path, force_clear: bool) -> (
     (true, cfg)
 }
 
+pub fn run_service_daemon(env: SysEnv) -> i32 {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let _ = setsid();
+        signal(SIGHUP, SIG_IGN);
+        signal(SIGPIPE, SIG_IGN);
+    }
+    let self_exe = std::env::current_exe().unwrap_or_else(|_| env.mod_dir.join("bin/cvchg"));
+    match Command::new(&self_exe)
+        .arg("service")
+        .env("MODDIR", &env.mod_dir)
+        .env("LOG_DIR", &env.log_dir)
+        .env("CONF", &env.conf_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("service-daemon spawn failed: {}", e);
+            1
+        }
+    }
+}
+
 pub fn run_service(env: SysEnv) -> i32 {
+    init_service_process(true);
     let _ = fs::create_dir_all(&env.log_dir);
     let log_path = env.log_file();
+    let panic_log = log_path.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        append_log(&panic_log, &format!("PANIC in service: {}", info));
+    }));
 
     let _lock = match ServiceLock::acquire(&env) {
         Some(l) => l,
@@ -236,16 +330,34 @@ pub fn run_service(env: SysEnv) -> i32 {
     );
 
     // Wait for Android boot completion
+    let getprop_cmd = find_cmd("getprop");
     for _ in 0..120 {
-        let ok = Command::new("getprop")
-            .arg("sys.boot_completed")
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
-            .unwrap_or(true);
-        if ok {
-            break;
+        if SVC_STOP.load(Ordering::Relaxed) {
+            return 0;
         }
-        thread::sleep(Duration::from_secs(2));
+        match Command::new(&getprop_cmd).arg("sys.boot_completed").output() {
+            Ok(o) => {
+                if String::from_utf8_lossy(&o.stdout).trim() == "1" {
+                    break;
+                }
+                sleep_stop_aware(2000);
+            }
+            Err(e) => {
+                append_log(
+                    &log_path,
+                    &format!("getprop unavailable ({}), waiting up to 15s for nodes", e),
+                );
+                for _ in 0..15 {
+                    if SVC_STOP.load(Ordering::Relaxed)
+                        || (env.vot_dir.join("UFCS_CURR").is_dir() && env.usb_online_file.is_file())
+                    {
+                        break;
+                    }
+                    sleep_stop_aware(1000);
+                }
+                break;
+            }
+        }
     }
 
     // Early boot driver stabilization wait
@@ -254,19 +366,24 @@ pub fn run_service(env: SysEnv) -> i32 {
         .unwrap_or(100);
     if uptime_s < 60 {
         for _ in 0..25 {
-            if env.vot_dir.join("UFCS_CURR").is_dir() && env.usb_online_file.is_file() {
+            if SVC_STOP.load(Ordering::Relaxed)
+                || (env.vot_dir.join("UFCS_CURR").is_dir() && env.usb_online_file.is_file())
+            {
                 break;
             }
-            thread::sleep(Duration::from_secs(1));
+            sleep_stop_aware(1000);
         }
-        thread::sleep(Duration::from_secs(5));
+        sleep_stop_aware(5000);
     } else {
         for _ in 0..10 {
-            if env.vot_dir.join("UFCS_CURR").is_dir() {
+            if SVC_STOP.load(Ordering::Relaxed) || env.vot_dir.join("UFCS_CURR").is_dir() {
                 break;
             }
-            thread::sleep(Duration::from_secs(1));
+            sleep_stop_aware(1000);
         }
+    }
+    if SVC_STOP.load(Ordering::Relaxed) {
+        return 0;
     }
 
     // Optional kernel helper module load (cvchg.ko built for Linux 6.12 / OnePlus 15)
@@ -274,7 +391,7 @@ pub fn run_service(env: SysEnv) -> i32 {
     if cvchg_loaded(&env) {
         append_log(&log_path, "cvchg.ko already loaded");
     } else if ko_path.is_file() {
-        let rc = Command::new("insmod")
+        let rc = Command::new(find_cmd("insmod"))
             .arg(&ko_path)
             .output()
             .map(|o| {
@@ -339,12 +456,15 @@ pub fn run_service(env: SysEnv) -> i32 {
     let self_exe = std::env::current_exe().unwrap_or_else(|_| env.mod_dir.join("bin/cvchg"));
 
     loop {
+        if SVC_STOP.load(Ordering::Relaxed) {
+            break;
+        }
         if controller_running(&env) {
             append_log(
                 &log_path,
                 "cvchg already running -> skip wait & pre-start clear",
             );
-            thread::sleep(Duration::from_secs(60));
+            sleep_stop_aware(60_000);
             continue;
         }
         let _ = service_sync_lifecycle(&env, &log_path, false);
@@ -353,33 +473,45 @@ pub fn run_service(env: SysEnv) -> i32 {
             append_log(&log_path, "usb online, skip netlink wait");
         } else {
             // Run `cvchg wait` as a child process so WebUI can observe CW_PID while blocking at 0% CPU.
+            let wait_err = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .map(Stdio::from)
+                .unwrap_or_else(|_| Stdio::null());
             let wait_rc = Command::new(&self_exe)
                 .arg("wait")
                 .env("MODDIR", &env.mod_dir)
                 .env("USB_ONLINE_FILE", &env.usb_online_file)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(wait_err)
                 .status()
                 .map(|s| s.code().unwrap_or(-1))
                 .unwrap_or_else(|_| wait_for_charger(&env.usb_online_file, true));
+            if SVC_STOP.load(Ordering::Relaxed) {
+                break;
+            }
             if wait_rc != 0 {
                 append_log(
                     &log_path,
                     &format!("charger wait rc={}, fallback 30s", wait_rc),
                 );
-                thread::sleep(Duration::from_secs(30));
+                sleep_stop_aware(30_000);
                 continue;
             }
         }
 
-        thread::sleep(Duration::from_secs(3));
+        sleep_stop_aware(3000);
+        if SVC_STOP.load(Ordering::Relaxed) {
+            break;
+        }
         if controller_running(&env) {
             append_log(
                 &log_path,
                 "cvchg already running -> skip pre-start clear & launch",
             );
-            thread::sleep(Duration::from_secs(60));
+            sleep_stop_aware(60_000);
             continue;
         }
 
@@ -418,13 +550,19 @@ pub fn run_service(env: SysEnv) -> i32 {
             }
             Err(_) => 1,
         };
+        if SVC_STOP.load(Ordering::Relaxed) {
+            service_clear_hooks(&env);
+            let _ = fs::remove_file(env.thermal_file());
+            let _ = fs::remove_file(env.state_file());
+            break;
+        }
 
         if rc == 42 || controller_running(&env) {
             append_log(
                 &log_path,
                 &format!("cvchg already running (rc={}) -> skip post-exit cleanup", rc),
             );
-            thread::sleep(Duration::from_secs(60));
+            sleep_stop_aware(60_000);
             continue;
         }
 
@@ -447,10 +585,14 @@ pub fn run_service(env: SysEnv) -> i32 {
                     rc
                 ),
             );
-            while read_trimmed(&env.usb_online_file).as_deref() == Some("1")
+            while !SVC_STOP.load(Ordering::Relaxed)
+                && read_trimmed(&env.usb_online_file).as_deref() == Some("1")
                 && is_failsafe_latched(&env)
             {
-                thread::sleep(Duration::from_secs(5));
+                sleep_stop_aware(5000);
+            }
+            if SVC_STOP.load(Ordering::Relaxed) {
+                break;
             }
             append_log(&log_path, "FAILSAFE_LATCH_ENDED -> release forces");
             let _ = service_sync_lifecycle(&env, &log_path, true);
@@ -461,9 +603,11 @@ pub fn run_service(env: SysEnv) -> i32 {
         let _ = service_sync_lifecycle(&env, &log_path, true);
         rotate_log_if_large(&log_path);
         if read_trimmed(&env.usb_online_file).as_deref() == Some("1") {
-            thread::sleep(Duration::from_secs(60));
+            sleep_stop_aware(60_000);
         }
     }
+    append_log(&log_path, "service stopped");
+    0
 }
 
 pub fn run_post_fs_data(env: SysEnv) -> i32 {
@@ -482,14 +626,15 @@ pub fn run_uninstall(env: SysEnv) -> i32 {
     clear_kernel_hooks(&env);
     shell_temp_inject_clear(&env);
     if cvchg_loaded(&env) {
-        let ok = Command::new("rmmod")
+        let rmmod_cmd = find_cmd("rmmod");
+        let ok = Command::new(&rmmod_cmd)
             .arg("cvchg")
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
         if !ok {
             thread::sleep(Duration::from_secs(1));
-            let ok2 = Command::new("rmmod")
+            let ok2 = Command::new(&rmmod_cmd)
                 .arg("cvchg")
                 .status()
                 .map(|s| s.success())

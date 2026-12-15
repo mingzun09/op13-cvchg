@@ -14,5 +14,5 @@ path = "rust/main.rs"
 opt-level = 3
 codegen-units = 1
 lto = true
-panic = "abort"
+panic = "unwind"
 strip = "symbols"

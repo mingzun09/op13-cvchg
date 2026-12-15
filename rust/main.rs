@@ -13,9 +13,26 @@ use std::process::ExitCode;
 
 use crate::control::run_controller;
 use crate::netlink::wait_for_charger;
-use crate::service::{run_post_fs_data, run_service, run_uninstall};
+use crate::service::{run_post_fs_data, run_service, run_service_daemon, run_uninstall};
 use crate::sys::{SysEnv, MODULE_VERSION};
 use crate::webui::dispatch_webui;
+
+fn usage_text() -> String {
+    format!(
+        "cvchg {} — OnePlus 15 multi-protocol constant-voltage charging controller\n\
+         Usage:\n  \
+           cvchg run              Run constant-voltage & thermal controller\n  \
+           cvchg wait [0|1]       Zero-polling netlink USB plug listener (default 1)\n  \
+           cvchg service          Boot daemon (insmod + wait + run + failsafe guard)\n  \
+           cvchg service-daemon   Spawn detached background service daemon (reparented)\n  \
+           cvchg post-fs-data     Early boot stale state cleanup\n  \
+           cvchg uninstall        Stop service, restore nodes/hooks, rmmod\n  \
+           cvchg webui <cmd> ...  WebUI backend CLI (status/nodes/diag/set_conf/...)\n  \
+           cvchg --version        Print version\n  \
+           cvchg --help           Show this help\n",
+        MODULE_VERSION
+    )
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -29,6 +46,7 @@ fn main() -> ExitCode {
             wait_for_charger(&env.usb_online_file, target)
         }
         "service" => run_service(env),
+        "service-daemon" => run_service_daemon(env),
         "post-fs-data" => run_post_fs_data(env),
         "uninstall" => run_uninstall(env),
         "webui" => {
@@ -40,18 +58,12 @@ fn main() -> ExitCode {
             println!("cvchg {} (Rust / OnePlus 15 SM8850)", MODULE_VERSION);
             0
         }
+        "--help" | "-h" | "help" => {
+            print!("{}", usage_text());
+            0
+        }
         _ => {
-            eprintln!(
-                "cvchg {} — OnePlus 15 multi-protocol constant-voltage charging controller\n\
-                 Usage:\n  \
-                   cvchg run              Run constant-voltage & thermal controller\n  \
-                   cvchg wait [0|1]       Zero-polling netlink USB plug listener (default 1)\n  \
-                   cvchg service          Boot daemon (insmod + wait + run + failsafe guard)\n  \
-                   cvchg post-fs-data     Early boot stale state cleanup\n  \
-                   cvchg uninstall        Stop service, restore nodes/hooks, rmmod\n  \
-                   cvchg webui <cmd> ...  WebUI backend CLI (status/nodes/diag/set_conf/...)",
-                MODULE_VERSION
-            );
+            eprint!("{}", usage_text());
             2
         }
     };
@@ -63,12 +75,17 @@ fn main() -> ExitCode {
 mod tests {
     use crate::config::{conf_update_keys, conf_write_default, Config};
     use crate::control::{
-        compute_eff_thresholds, compute_pps_envelope, GaugeTracker, PidState, ThermalState,
+        compute_eff_thresholds, compute_eff_thresholds_with_ladder, compute_pps_envelope,
+        GaugeTracker, PidState, ThermalState,
     };
     use crate::netlink::uevent_is_power_supply;
     use crate::power::{cap_for_proto_with_imax, cap_from_power};
-    use crate::sys::{read_battery_log, SysEnv, VOT_NODES};
+    use crate::sys::{
+        classify_module_argv, has_other_service_in_tree, is_valid_cell_vbat_mv, normalize_dir,
+        read_battery_log, SysEnv, VOT_NODES,
+    };
     use crate::webui::{dispatch_webui, validate_csv_name};
+    use std::collections::HashMap;
     use std::fs;
     use std::path::PathBuf;
 
@@ -336,5 +353,115 @@ mod tests {
         assert!(!env.log_dir.join(csv_name).exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_other_service_excludes_ancestors_and_descendants() {
+        let mut ppid = HashMap::new();
+        // Tree: 1 -> 100(ksud) -> 200(sh service.sh) -> 300(self: cvchg service)
+        ppid.insert(100, 1);
+        ppid.insert(200, 100);
+        ppid.insert(300, 200);
+        // Self parent/ancestor must never cause self to think another service is running
+        assert!(!has_other_service_in_tree(300, &[200], &ppid));
+        // Descendant of self must also be excluded
+        ppid.insert(301, 300);
+        assert!(!has_other_service_in_tree(300, &[200, 301], &ppid));
+        // Separate sibling/unrelated service process (pid=400) MUST be detected
+        ppid.insert(400, 1);
+        assert!(has_other_service_in_tree(300, &[200, 400], &ppid));
+    }
+
+    #[test]
+    fn test_classify_module_argv_and_trailing_slash() {
+        assert_eq!(
+            normalize_dir(PathBuf::from("/data/adb/modules/cvchg/")),
+            PathBuf::from("/data/adb/modules/cvchg")
+        );
+        assert_eq!(normalize_dir(PathBuf::from("/")), PathBuf::from("/"));
+
+        let md = "/data/adb/modules/cvchg/";
+        assert_eq!(
+            classify_module_argv(
+                md,
+                &[
+                    "/data/adb/modules/cvchg/bin/cvchg".into(),
+                    "service".into()
+                ]
+            ),
+            Some("service")
+        );
+        assert_eq!(
+            classify_module_argv(
+                md,
+                &["/data/adb/modules/cvchg/bin/cvchg".into(), "run".into()]
+            ),
+            Some("run")
+        );
+        assert_eq!(
+            classify_module_argv(
+                md,
+                &["/data/adb/modules/cvchg/bin/cvchg".into(), "wait".into()]
+            ),
+            Some("wait")
+        );
+        // Must NOT misclassify service-daemon or webui status as running daemon
+        assert_eq!(
+            classify_module_argv(
+                md,
+                &[
+                    "/data/adb/modules/cvchg/bin/cvchg".into(),
+                    "service-daemon".into()
+                ]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_module_argv(
+                md,
+                &[
+                    "/data/adb/modules/cvchg/bin/cvchg".into(),
+                    "webui".into(),
+                    "status".into()
+                ]
+            ),
+            None
+        );
+        // Wrapper sh service.sh is recognized, while `sh -c ...` is ignored
+        assert_eq!(
+            classify_module_argv(
+                md,
+                &["sh".into(), "/data/adb/modules/cvchg/service.sh".into()]
+            ),
+            Some("service")
+        );
+        assert_eq!(
+            classify_module_argv(
+                md,
+                &[
+                    "sh".into(),
+                    "-c".into(),
+                    "ps | grep /data/adb/modules/cvchg/service.sh".into()
+                ]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_vbat_sanity_guard_and_pps_no_ko_clamp() {
+        assert!(is_valid_cell_vbat_mv(4420));
+        assert!(!is_valid_cell_vbat_mv(8840));
+        assert!(!is_valid_cell_vbat_mv(4420000));
+        assert!(!is_valid_cell_vbat_mv(0));
+
+        let cfg = Config::default(); // PPS_SETPOINT=4550
+        let with_ko = compute_eff_thresholds_with_ladder(&cfg, 8, true);
+        assert_eq!(with_ko.setpoint, 4550);
+        let without_ko = compute_eff_thresholds_with_ladder(&cfg, 8, false);
+        assert_eq!(without_ko.setpoint, 4465);
+        // UFCS stays untouched at 4560mV
+        let ufcs_without_ko = compute_eff_thresholds_with_ladder(&cfg, 15, false);
+        assert_eq!(ufcs_without_ko.setpoint, 4560);
     }
 }
