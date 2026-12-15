@@ -7,7 +7,7 @@
 ![Rust](https://img.shields.io/badge/Core-Pure%20Rust%20(0%20deps%2C%20musl%20static)-orange)
 ![WebUI](https://img.shields.io/badge/WebUI-zh--CN%20%7C%20zh--TW%20%7C%20en%20%7C%20ja-green)
 
-本项目移植并重构自 [`mingzun09/op13-cvchg`](https://github.com/mingzun09/op13-cvchg)，当前版本 **`v2.0.0`**（`versionCode=100`），适用于 **KernelSU / KernelSU-Next / SukiSU / APatch / Magisk**。
+本项目移植并重构自 [`mingzun09/op13-cvchg`](https://github.com/mingzun09/op13-cvchg)，当前版本 **`v2.0.1`**（`versionCode=101`），支持 `updateJson` 在线检查更新，适用于 **KernelSU / KernelSU-Next / SukiSU / APatch / Magisk**。
 
 **不刷分区、不改 `dtbo`、不修改原厂 `oplus_chg_v2.ko` 镜像**：全部控制完全发生在运行期且可逆——通过 **Rust 原生 `/proc/oplus-votable` 恒压与闭环温控控制器**（及可选的 Linux 6.12 运行期内核辅助模块 `cvchg.ko`），接管 **UFCS（`15`，最高 120W / 10900 mA）** 与 **PPS（`8`，最高 55W / 5000 mA）**，而 **SVOOC（`14`）与 PD（`6`）自动旁路交还原厂**。停用、卸载、系统旁路充电（PLC）或触发高温退回（`>= 50.0°C`）时无残留交还原厂（电芯过压红线 `FAILSAFE=4575 mV` 锁存除外）。
 
@@ -107,17 +107,24 @@ python build.py
 - 使用 `node -c` 校验 `webroot/i18n.js` 与 `webroot/app.js` 语法；
 - 以标准 Unix 权限（可执行文件 `0755`，其余 `0644`）生成 `产物/cvchg-op15-v2.0.0.zip` 与 `.sha256`。
 
-### 3. （可选）编译一加 15 Linux 6.12 内核辅助模块 `cvchg.ko`
+### 3. 编译一加 15 Linux 6.12 内核辅助模块 `cvchg.ko`（已集成至 GitHub Actions 自动发布）
 
-> **说明**：原版一加 13 的 `cvchg.ko` 基于 Linux 6.6 编译，因 vermagic / `struct module` ABI 不兼容无法在一加 15（Linux 6.12）加载，本发行版默认不内置旧 `.ko`。**无 `cvchg.ko` 时，Rust 用户态恒压控制、速度型 PI 闭环温控、壳温注入、PLC 旁路让渡、Netlink 守护与多语言 WebUI 均可独立完整运行**（PPS 会自动保护性钳制至 `<= 4465 mV`）。
+> **说明**：从 `v2.0.1` 起，GitHub Releases 刷机包已由 GitHub Actions 基于官方开源仓库 `OnePlusOSS/android_kernel_common_oneplus_sm8850`（`gki_defconfig` + `CONFIG_CFI_CLANG=y` + `gki/aarch64/abi.stg` 官方冻结 KMI-6 CRC）自动编译并内置 `bin/cvchg.ko`，刷入重启即可直接启用 `warm_hook` / `full_hook` / `ladder_hook` / `pdo_hook` 全部 4 项内核钩子。
 
-如需启用 `full_hook` / `ladder_hook` / `warm_hook` / `pdo_hook` 全部 4 项内核钩子，请在具备一加 15 Linux 6.12 已编译内核树（含 `Module.symvers`）的 Linux 环境中编译：
+如需本地自行编译：
 
 ```bash
-KT=/path/to/android_kernel_common_oneplus_sm8850/out ./src/build.sh
+git clone --depth=1 --branch oneplus/sm8850_b_16.0.0_oneplus_15 \
+  https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850.git /tmp/op15_kernel
+make -C /tmp/op15_kernel ARCH=arm64 LLVM=1 gki_defconfig
+/tmp/op15_kernel/scripts/config --file /tmp/op15_kernel/.config \
+  --disable CONFIG_RUST --disable CONFIG_ANDROID_BINDER_IPC_RUST \
+  --disable CONFIG_ASHMEM_RUST --disable CONFIG_RUST_INLINE_HELPERS
+make -C /tmp/op15_kernel ARCH=arm64 LLVM=1 olddefconfig
+make -C /tmp/op15_kernel ARCH=arm64 LLVM=1 -j$(nproc) modules_prepare
+python3 tools/gen_op15_symvers.py /tmp/op15_kernel/gki/aarch64/abi.stg /tmp/op15_kernel/Module.symvers
+KT=/tmp/op15_kernel bash src/build.sh
 ```
-
-将生成的 `产物/cvchg/bin/cvchg.ko` 放回模块目录后重新执行 `python build.py` 打包刷入，模块启动时将自动加载并按生命周期同步全部内核钩子。
 
 ---
 

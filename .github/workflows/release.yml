@@ -1,4 +1,4 @@
-name: Build & Release OnePlus 15 cvchg (Rust)
+name: Build & Release OnePlus 15 cvchg (Rust + Linux 6.12 ko)
 
 on:
   push:
@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional tag (e.g. v2.0.0) to create/update a formal GitHub Release"
+        description: "Optional tag (e.g. v2.0.1) to create/update a formal GitHub Release"
         required: false
         default: ""
 
@@ -26,10 +26,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install AArch64 cross-linker
+      - name: Install Rust AArch64 cross-linker & Linux 6.12 LLVM kernel build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu file
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu file \
+            bc bison flex libelf-dev libssl-dev python3-elftools kmod cpio
+          if sudo apt-get install -y --no-install-recommends clang-19 lld-19 llvm-19; then
+            echo "LLVM_BIN=/usr/lib/llvm-19/bin" >> "$GITHUB_ENV"
+          elif sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18; then
+            echo "LLVM_BIN=/usr/lib/llvm-18/bin" >> "$GITHUB_ENV"
+          else
+            sudo apt-get install -y --no-install-recommends clang lld llvm
+            echo "LLVM_BIN=/usr/bin" >> "$GITHUB_ENV"
+          fi
 
       - name: Setup Rust stable & aarch64-unknown-linux-musl target
         run: |
@@ -53,7 +63,31 @@ jobs:
             exit 1
           fi
 
-      - name: Audit shell scripts, WebUI JS syntax, and 4-locale i18n parity
+      - name: Build OnePlus 15 Linux 6.12 cvchg.ko (OnePlusOSS android16-6.12 GKI KMI-6)
+        run: |
+          export PATH="${LLVM_BIN}:$PATH"
+          clang --version | head -n 2
+          KT=/tmp/op15_kernel
+          rm -rf "$KT"
+          git clone --depth=1 --branch oneplus/sm8850_b_16.0.0_oneplus_15 \
+            https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850.git "$KT"
+          make -C "$KT" ARCH=arm64 LLVM=1 gki_defconfig
+          "$KT/scripts/config" --file "$KT/.config" \
+            --disable CONFIG_RUST \
+            --disable CONFIG_ANDROID_BINDER_IPC_RUST \
+            --disable CONFIG_ASHMEM_RUST \
+            --disable CONFIG_RUST_INLINE_HELPERS
+          make -C "$KT" ARCH=arm64 LLVM=1 olddefconfig
+          make -C "$KT" ARCH=arm64 LLVM=1 -j"$(nproc)" modules_prepare
+          python3 tools/gen_op15_symvers.py "$KT/gki/aarch64/abi.stg" "$KT/Module.symvers"
+          KT="$KT" LLVM_BIN="$LLVM_BIN" bash src/build.sh
+          modinfo 产物/cvchg/bin/cvchg.ko
+          VERMAGIC=$(modinfo -F vermagic 产物/cvchg/bin/cvchg.ko)
+          echo "KO_VERMAGIC=${VERMAGIC}" >> "$GITHUB_ENV"
+          echo "KO_BYTES=$(stat -c %s 产物/cvchg/bin/cvchg.ko)" >> "$GITHUB_ENV"
+          echo "$VERMAGIC" | grep -q "SMP preempt mod_unload modversions aarch64"
+
+      - name: Audit shell scripts, update.json, WebUI JS syntax, and 4-locale i18n parity
         run: |
           sh -n 产物/cvchg/service.sh
           sh -n 产物/cvchg/post-fs-data.sh
@@ -64,6 +98,24 @@ jobs:
           bash -n src/build.sh
           node -c 产物/cvchg/webroot/i18n.js
           node -c 产物/cvchg/webroot/app.js
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          prop = {}
+          for line in Path("产物/cvchg/module.prop").read_text(encoding="utf-8").splitlines():
+              if "=" in line:
+                  k, v = line.split("=", 1)
+                  prop[k.strip()] = v.strip()
+
+          upd = json.loads(Path("update.json").read_text(encoding="utf-8"))
+          assert upd["version"] == prop["version"], f"version mismatch: {upd['version']} vs {prop['version']}"
+          assert isinstance(upd["versionCode"], int) and upd["versionCode"] == int(prop["versionCode"]), "versionCode mismatch"
+          assert upd["zipUrl"].endswith(f"/cvchg-op15-{prop['version']}.zip"), f"unexpected zipUrl: {upd['zipUrl']}"
+          assert prop.get("updateJson", "").startswith("https://"), "module.prop missing valid updateJson"
+          assert Path("changelog.md").is_file(), "changelog.md missing"
+          print("update.json & module.prop validated:", upd)
+          PY
           node <<'EOF'
           const fs = require("fs");
           const vm = require("vm");
@@ -110,8 +162,9 @@ jobs:
           console.log(`i18n audit passed: ${SUPPORTED.join(", ")} (${baseKeys.size} keys each)`);
           EOF
 
-      - name: Package KernelSU / Magisk flashable zip
+      - name: Package KernelSU / Magisk flashable zip (with bin/cvchg.ko)
         run: |
+          test -f 产物/cvchg/bin/cvchg.ko
           python3 build.py
           MOD_VER=$(awk -F= '$1=="version"{print $2; exit}' 产物/cvchg/module.prop | tr -d '\r ')
           MOD_CODE=$(awk -F= '$1=="versionCode"{print $2; exit}' 产物/cvchg/module.prop | tr -d '\r ')
@@ -127,7 +180,7 @@ jobs:
             echo "BIN_BYTES=${BIN_BYTES}"
             echo "ZIP_SHA=${ZIP_SHA}"
           } >> "$GITHUB_ENV"
-          ls -lh "$ZIP_PATH" "$SHA_PATH"
+          ls -lh "$ZIP_PATH" "$SHA_PATH" 产物/cvchg/bin/cvchg.ko
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
@@ -136,6 +189,7 @@ jobs:
           path: |
             ${{ env.ZIP_PATH }}
             ${{ env.SHA_PATH }}
+            产物/cvchg/bin/cvchg.ko
           retention-days: 30
 
       - name: Publish formal GitHub Release
@@ -145,34 +199,32 @@ jobs:
         run: |
           TAG="${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}"
           cat > release_notes.md <<EOF
-          ## OnePlus 15 多协议恒压充电控制模块 \`cvchg\` ${TAG}（Rust Edition）
+          ## OnePlus 15 多协议恒压充电控制模块 \`cvchg\` ${TAG}（Rust + Linux 6.12 内核钩子完整版）
 
-          适用设备：**OnePlus 15（\`PLK110\` / \`CPH2745\` / \`CPH2747\`，SM8850 / Linux 6.12）**，兼容 KernelSU / KernelSU-Next / SukiSU / APatch / Magisk。
+          适用设备：**OnePlus 15（\`PLK110\` / \`CPH2745\` / \`CPH2747\`，SM8850 / Linux 6.12 / android16-6.12 GKI）**，兼容 KernelSU / KernelSU-Next / SukiSU / APatch / Magisk。
 
           ### 核心更新
-          - **纯静态 Rust 核心（0 外部依赖）**：单一 \`aarch64-unknown-linux-musl\` 原生静态二进制（\`${BIN_BYTES} B\`，无 \`PT_INTERP\`，64 KB 段对齐，兼容 Android 16 4 KB / 16 KB 页），完整替代旧版 Shell 控制器、公共库、WebUI 脚本与独立 \`charger_wait\`。
-          - **一加 15 深度适配**：基于官方开源内核（\`OnePlusOSS\` SM8850）对齐 UFCS 120W（10900 mA）/ PPS 55W（5000 mA）与 2S 7300 mAh 电芯参数；未加载 Linux 6.12 \`cvchg.ko\` 时自动将 PPS 生效目标钳制至 \`<= 4465 mV\` 避开 4475 mV 末档掉 5V。
-          - **多语言 MIUIX WebUI（i18n）**：内置 **简体中文 / 繁體中文 / English / 日本語** 四语实时切换，兼容三参数/两参数/单参数 \`ksu.exec\` 桥接，新增动态机型、UFCS PDO 状态与读取错误详情提示。
-          - **稳定性与安全加固**：
-            - 修复祖先进程互斥误判、僵尸进程误判与 \`MODDIR\` 尾斜杠失配；
-            - 新增 \`service-daemon\` 二次派生脱离会话启动、\`SIGHUP\`/\`SIGPIPE\` 免疫与原生 POSIX \`kill(2)\`；
-            - 启用 \`panic = "unwind"\` + \`Controller Drop\` / \`catch_unwind\` 异常自动释放全部 votable 投票与壳温注入；
-            - 新增单芯电压 \`2500..=5200 mV\` 量纲护栏，防止异常总压/微伏读数误触发 FAILSAFE。
+          - **内置一加 15 Linux 6.12 \`bin/cvchg.ko\`（\`${KO_BYTES} B\`）**：
+            - 基于官方开源内核 \`OnePlusOSS/android_kernel_common_oneplus_sm8850\`（\`gki_defconfig\` + \`CONFIG_CFI_CLANG=y\` + 官方冻结 \`gki/aarch64/abi.stg\` KMI-6 CRC）编译；
+            - 刷入重启后自动启用全部 4 项运行期可逆内核钩子：\`warm_hook\`（WARM 44.0→50.0°C）、\`full_hook\`（满充票拦截）、\`ladder_hook\`（阶梯末档改写）与 \`pdo_hook\`（UFCS ADSP PDO 超时自愈）。
+          - **新增在线更新（\`updateJson\`）**：\`module.prop\` 已接入 \`updateJson\`，管理器可直接检测后续更新与查看 \`changelog.md\`。
+          - **纯静态 Rust 核心（0 外部依赖）**：\`aarch64-unknown-linux-musl\` 原生静态二进制（\`${BIN_BYTES} B\`，无 \`PT_INTERP\`，64 KB 段对齐）+ MIUIX 四语言 WebUI（简体中文 / 繁體中文 / English / 日本語）。
 
           ### 安装说明
-          1. 下载下方 \`$(basename "$ZIP_PATH")\`，在 KernelSU / APatch / Magisk 管理器中刷入并重启设备（覆盖升级自动保留 \`cvchg.conf\` 与 \`logs/\`）。
-          2. 本包默认不含旧版 Linux 6.6 \`cvchg.ko\`，用户态恒压控制、速度型 PI 闭环温控、壳温注入、PLC 旁路让渡与多语言 WebUI 均可直接独立运行；如需全部内核钩子，可参考 README 使用一加 15 Linux 6.12 内核树自行编译 \`cvchg.ko\`。
+          1. 下载下方 \`$(basename "$ZIP_PATH")\`，在 KernelSU / APatch / Magisk 管理器中直接覆盖刷入并重启设备（自动保留既有 \`cvchg.conf\` 与 \`logs/\`）。
+          2. 重启后打开 WebUI「总览」与「诊断」页，确认 \`cvchg.ko\` 已加载且 \`warm / full / ladder / pdo\` 钩子就绪。
 
           ### 校验信息
           - **版本**：\`${MOD_VER}\`（\`versionCode=${MOD_CODE}\`）
+          - **内核模块 vermagic**：\`${KO_VERMAGIC}\`
           - **刷机包 SHA-256**：\`${ZIP_SHA}\`
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$ZIP_PATH" "$SHA_PATH" --clobber
-            gh release edit "$TAG" --title "cvchg ${TAG} (OnePlus 15 Rust Edition)" --notes-file release_notes.md --draft=false --prerelease=false
+            gh release upload "$TAG" "$ZIP_PATH" "$SHA_PATH" update.json --clobber
+            gh release edit "$TAG" --title "cvchg ${TAG} (OnePlus 15 Rust + Linux 6.12 ko)" --notes-file release_notes.md --draft=false --prerelease=false
           else
-            gh release create "$TAG" "$ZIP_PATH" "$SHA_PATH" \
-              --title "cvchg ${TAG} (OnePlus 15 Rust Edition)" \
+            gh release create "$TAG" "$ZIP_PATH" "$SHA_PATH" update.json \
+              --title "cvchg ${TAG} (OnePlus 15 Rust + Linux 6.12 ko)" \
               --notes-file release_notes.md
           fi
