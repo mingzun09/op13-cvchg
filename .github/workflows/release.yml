@@ -31,7 +31,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu file \
-            bc bison flex libelf-dev libssl-dev python3-elftools kmod cpio
+            bc bison flex libelf-dev libssl-dev kmod cpio
+          sudo apt-get install -y --no-install-recommends python3-pyelftools \
+            || python3 -m pip install --break-system-packages pyelftools
           if sudo apt-get install -y --no-install-recommends clang-19 lld-19 llvm-19; then
             echo "LLVM_BIN=/usr/lib/llvm-19/bin" >> "$GITHUB_ENV"
           elif sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18; then
