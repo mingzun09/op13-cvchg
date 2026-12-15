@@ -31,7 +31,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu file \
-            bc bison flex libelf-dev libdw-dev libssl-dev pkg-config kmod cpio dwarves
+            bc bison flex libelf-dev libdw-dev libssl-dev zlib1g-dev pkg-config kmod cpio dwarves
           sudo apt-get install -y --no-install-recommends python3-pyelftools \
             || python3 -m pip install --break-system-packages pyelftools
           if sudo apt-get install -y --no-install-recommends clang-19 lld-19 llvm-19; then
@@ -101,7 +101,9 @@ jobs:
               exit 1
             }
           done
-          make -C "$KT" ARCH=arm64 LLVM=1 -j"$(nproc)" modules_prepare
+          make -C "$KT" ARCH=arm64 LLVM=1 \
+            HOSTCFLAGS="-Wno-error=incompatible-pointer-types-discards-qualifiers" \
+            -j"$(nproc)" modules_prepare
           python3 tools/gen_op15_symvers.py "$KT/gki/aarch64/abi.stg" "$KT/Module.symvers"
           EXPECTED_TM_SIZE=0x640 EXPECTED_INIT_OFF=0x188 EXPECTED_EXIT_OFF=0x5f8 \
             KT="$KT" LLVM_BIN="$LLVM_BIN" bash src/build.sh
