@@ -217,9 +217,16 @@ if [ "$DO_BUILD_KO" = "1" ]; then
     echo "   源码   : $SRC_PATH -> $BUILD/$SRC_BASE  ($(stat -c%s "$BUILD/$SRC_BASE") B)"
 
     cd "$KT"
+    FILTERED_EXTRA=""
     if [ -n "$EXTRA_SYMVERS" ]; then
-        echo "   额外CRC: $EXTRA_SYMVERS"
-        make ARCH=arm64 LLVM=1 M="$BUILD" KBUILD_EXTRA_SYMBOLS="$EXTRA_SYMVERS" modules 2>&1
+        awk 'NR==FNR{seen[$2]=1; next} !seen[$2]{print}' "$KT/Module.symvers" "$EXTRA_SYMVERS" > "$BUILD/extra.symvers"
+        if [ -s "$BUILD/extra.symvers" ]; then
+            FILTERED_EXTRA="$BUILD/extra.symvers"
+        fi
+    fi
+    if [ -n "$FILTERED_EXTRA" ]; then
+        echo "   额外CRC: $EXTRA_SYMVERS (去重后 $(wc -l < "$FILTERED_EXTRA") 条)"
+        make ARCH=arm64 LLVM=1 M="$BUILD" KBUILD_EXTRA_SYMBOLS="$FILTERED_EXTRA" modules 2>&1
     else
         make ARCH=arm64 LLVM=1 M="$BUILD" modules 2>&1
     fi
